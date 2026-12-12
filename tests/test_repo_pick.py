@@ -1682,6 +1682,39 @@ class TestDualSkillPackagingAndConsistency(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"SBOM should reject R3 case {idx_r3}"):
                     generate_sbom.build_cyclonedx_sbom(z_r3)
 
+            # 6. Windows `\\?\C:\Users\RUNNER~1\...` 本地盘符前缀 + 8.3 短路径兼容（同时继续严拦 `\\?\UNC\...`）
+            if os.name == "nt":
+                w_repo = Path(tmp) / "win83_repo"
+                (w_repo / ".tox" / "evil").mkdir(parents=True)
+                w_root_res = w_repo.resolve()
+                fake_83_root = Path(r"C:\Users\RUNNER~1\AppData\Local\Temp\win83_repo")
+                link_entry = w_root_res / ".claude"
+                with mock.patch.object(
+                    repo_safety,
+                    "is_symlink_or_junction",
+                    side_effect=lambda p: Path(p) == link_entry,
+                ), mock.patch(
+                    "os.readlink",
+                    return_value=r"\\?\C:\Users\RUNNER~1\AppData\Local\Temp\win83_repo\.tox\evil",
+                ):
+                    esc_w, res_w = repo_safety._symlink_escapes_safely(
+                        link_entry, w_root_res, alt_root_abs=fake_83_root
+                    )
+                    self.assertFalse(esc_w)
+                    self.assertEqual(res_w, w_root_res / ".tox" / "evil")
+                with mock.patch.object(
+                    repo_safety,
+                    "is_symlink_or_junction",
+                    side_effect=lambda p: Path(p) == link_entry,
+                ), mock.patch(
+                    "os.readlink",
+                    return_value=r"\\?\UNC\attacker.example\share\evil",
+                ):
+                    esc_unc, _ = repo_safety._symlink_escapes_safely(
+                        link_entry, w_root_res, alt_root_abs=fake_83_root
+                    )
+                    self.assertTrue(esc_unc)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
