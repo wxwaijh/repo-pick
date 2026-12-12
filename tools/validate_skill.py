@@ -60,6 +60,14 @@ SCRIPT_TOKEN_RE = re.compile(
 )
 EXTERNAL_ECOSYSTEM_SCRIPTS = {"setup.py", "manage.py", "conftest.py"}
 IGNORED_PACK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+TEXT_NORMALIZE_EXTS = frozenset({".py", ".md", ".json", ".yml", ".yaml", ".txt", ".sh", ".toml", ".svg", ".cfg"})
+
+
+def normalize_pack_bytes(rel_posix: str, raw: bytes) -> bytes:
+    """对纯文本打包文件统一换行符 CRLF -> LF，保证 Windows 与 Linux 产出完全一致的 ZIP 与文件 SHA-256。"""
+    if PurePosixPath(rel_posix).suffix.lower() in TEXT_NORMALIZE_EXTS and b"\x00" not in raw:
+        return raw.replace(b"\r\n", b"\n")
+    return raw
 
 
 def _is_symlink_or_junction(p: Path) -> bool:
@@ -265,8 +273,8 @@ def validate_skill_dir(skill_dir: Path) -> list[str]:
     errors: list[str] = []
     skill_root = skill_dir.resolve()
     skill_md = skill_dir / "SKILL.md"
-    if skill_md.is_symlink():
-        return [f"核心文件不能为符号链接：{skill_md}"]
+    if _is_symlink_or_junction(skill_md):
+        return [f"核心文件不能为符号链接或目录联接：{skill_md}"]
     if not skill_md.is_file():
         return [f"缺少核心文件：{skill_md}"]
 
@@ -375,12 +383,13 @@ def _expected_skill_file_hashes(skill_dir: Path) -> dict[str, str]:
     root = skill_dir.resolve()
     hashes: dict[str, str] = {}
     for p in sorted(root.rglob("*"), key=lambda x: x.as_posix()):
-        if p.is_symlink() or not p.is_file():
+        if _is_symlink_or_junction(p) or not p.is_file():
             continue
         rel = p.relative_to(root)
         if "__pycache__" in rel.parts or p.suffix == ".pyc" or p.name in IGNORED_PACK_NAMES:
             continue
-        hashes[rel.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        rel_posix = rel.as_posix()
+        hashes[rel_posix] = hashlib.sha256(normalize_pack_bytes(rel_posix, p.read_bytes())).hexdigest()
     return hashes
 
 
@@ -398,6 +407,9 @@ def _check_zip_member_path(member: str, zip_name: str) -> tuple[str, list[str]]:
     if ".." in parts:
         errs.append(f"[{zip_name}] ZIP 包含路径穿越条目：{member}")
     for seg in parts:
+        if seg.endswith((".", " ")):
+            errs.append(f"[{zip_name}] ZIP 条目名以句点或空格结尾（Windows 文件名非法）：{member}")
+            break
         stem = seg.split(".", 1)[0].upper()
         if stem in WINDOWS_RESERVED_NAMES:
             errs.append(f"[{zip_name}] ZIP 包含 Windows 保留设备名：{member}")
@@ -434,7 +446,8 @@ def validate_zip(zip_path: Path, skill_dir: Path | None = None) -> list[str]:
             seen_fold.add(fold_key)
 
             base = PurePosixPath(norm).name
-            if "__pycache__" in parts or norm.endswith(".pyc") or base in IGNORED_PACK_NAMES or base == ".env":
+            is_sensitive_env = base == ".env" or (base.startswith(".env.") and base != ".env.example")
+            if "__pycache__" in parts or norm.endswith(".pyc") or base in IGNORED_PACK_NAMES or is_sensitive_env:
                 errors.append(f"[{zip_path.name}] ZIP 混入缓存/系统垃圾或敏感文件：{member}")
 
             if not info.is_dir():
@@ -450,6 +463,8 @@ def validate_zip(zip_path: Path, skill_dir: Path | None = None) -> list[str]:
                 if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
                     errors.append(f"[{zip_path.name}] ZIP 总解压体积超过上限 ({MAX_ZIP_TOTAL_BYTES} B)")
                     break
+                if _has_hardcoded_secret(raw):
+                    errors.append(f"[{zip_path.name}] ZIP 条目检测到疑似硬编码密钥或私钥：{member}")
                 zip_hashes[norm] = hashlib.sha256(raw).hexdigest()
 
         if skill_dir is not None:

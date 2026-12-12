@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-github_client.py — repo-xray v2.0.0 GitHub 只读 HTTP 客户端、私有缓存（带自动 FIFO 容量 GC）与递归目录树拉取器（纯标准库）。
+github_client.py — repo-pick v2.1.0 GitHub 只读 HTTP 客户端、私有缓存（带自动 FIFO 容量 GC）与递归目录树拉取器（纯标准库）。
 
 安全保证：
   - 零第三方依赖，零 subprocess 调用，仅向 api.github.com / raw.githubusercontent.com 发只读 GET；
@@ -25,11 +25,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from xray_guard import VERSION
+from pick_guard import VERSION
 
 GITHUB_API_BASE = "https://api.github.com"
 RAW_GITHUB_BASE = "https://raw.githubusercontent.com"
-USER_AGENT = f"repo-xray/{VERSION}"
+USER_AGENT = f"repo-pick/{VERSION}"
 DEFAULT_CACHE_TTL_SEC = 600
 MAX_RAW_BYTES = 250_000
 MAX_API_JSON_BYTES = 5_000_000
@@ -37,7 +37,7 @@ MAX_CACHE_FILES = 200
 MAX_CACHE_TOTAL_BYTES = 15_000_000
 CACHE_MAX_AGE_GC_SEC = 86_400
 
-OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
 CACHE_KEY_RE = re.compile(r"^[0-9a-f]{16,64}$")
 
@@ -69,11 +69,19 @@ _HTTP_OPENER = urllib.request.build_opener(_SameHostAuthRedirectHandler())
 
 
 def validate_owner_repo(raw: str) -> str:
-    """严格校验 owner/repo 或 GitHub URL，拒绝路径穿越、查询串与异常片段。"""
-    target = (raw or "").strip().strip("/")
-    m = re.match(r"^https?://github\.com/([^/?#\s]+/[^/?#\s]+?)(?:\.git)?/?$", target)
+    """严格校验 owner/repo 或 GitHub URL（支持 www、无 scheme、?query/#fragment、.git 与 /tree/...），拒绝路径穿越。"""
+    target = (raw or "").strip()
+    m = re.match(
+        r"^(?:https?://)?(?:www\.)?github\.com/([^/?#\s]+/[^/?#\s]+?)(?:\.git)?(?:/(?:tree|blob|releases|issues|pull)/[^\s?#]*)?/?(?:[?#][^\s]*)?$",
+        target,
+        re.I,
+    )
     if m:
         target = m.group(1)
+    else:
+        target = target.strip("/")
+        if target.endswith(".git") and "/" in target:
+            target = target[:-4]
     if not OWNER_REPO_RE.fullmatch(target):
         raise ValueError(f"仓库格式不合法（应为标准 owner/repo，收到：{raw!r}）")
     _, repo_name = target.split("/", 1)
@@ -82,21 +90,23 @@ def validate_owner_repo(raw: str) -> str:
     return target
 
 
-def cache_dir_path() -> Path:
-    """返回每用户私有缓存目录，严禁使用共享 /tmp 固定目录防止投毒与符号链接覆写。"""
+def cache_dir_path() -> Path | None:
+    """返回每用户私有缓存目录，严禁使用共享 /tmp 固定目录；Windows 无安全用户目录时返回 None 禁用缓存。"""
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA", "").strip()
         if base:
-            return Path(base) / "repo-xray" / "cache"
+            return Path(base) / "repo-pick" / "cache"
     else:
         xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
         if xdg:
-            return Path(xdg) / "repo-xray"
+            return Path(xdg) / "repo-pick"
     try:
-        return Path.home() / ".cache" / "repo-xray"
+        return Path.home() / ".cache" / "repo-pick"
     except Exception:
+        if os.name == "nt":
+            return None
         uid = os.getuid() if hasattr(os, "getuid") else "user"
-        return Path(tempfile.gettempdir()) / f"repo-xray-cache-{uid}"
+        return Path(tempfile.gettempdir()) / f"repo-pick-cache-{uid}"
 
 
 def _ensure_safe_cache_dir(cdir: Path) -> bool:
@@ -128,7 +138,7 @@ def read_cache(cache_key: str, ttl_sec: int, *, cdir: Path | None = None) -> dic
     if ttl_sec <= 0 or not CACHE_KEY_RE.fullmatch(cache_key):
         return None
     cache_dir = cdir if cdir is not None else cache_dir_path()
-    if not _ensure_safe_cache_dir(cache_dir):
+    if cache_dir is None or not _ensure_safe_cache_dir(cache_dir):
         return None
     path = cache_dir / f"{cache_key}.json"
     if path.is_symlink():
@@ -169,7 +179,7 @@ def prune_cache_dir(
     max_total_bytes: int = MAX_CACHE_TOTAL_BYTES,
     max_age_sec: int = CACHE_MAX_AGE_GC_SEC,
 ) -> int:
-    """按过期时间与 LRU 容量上限自动清理私有缓存碎文件，防止长期高频探矿造成磁盘膨胀。"""
+    """按过期时间与写入时间 FIFO 容量上限自动清理私有缓存碎文件，防止长期高频探矿造成磁盘膨胀。"""
     removed = 0
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
     entries: list[tuple[float, int, Path]] = []
@@ -218,7 +228,7 @@ def write_cache(cache_key: str, payload: dict[str, Any], ttl_sec: int, *, cdir: 
     if ttl_sec <= 0 or not CACHE_KEY_RE.fullmatch(cache_key) or not isinstance(payload, dict):
         return
     cache_dir = cdir if cdir is not None else cache_dir_path()
-    if not _ensure_safe_cache_dir(cache_dir):
+    if cache_dir is None or not _ensure_safe_cache_dir(cache_dir):
         return
     target = cache_dir / f"{cache_key}.json"
     if target.is_symlink():
@@ -420,6 +430,9 @@ def fetch_decoded_content(
         # P0-02: 合法 0 字节空文件（如空 __init__.py）GitHub /contents 返回 size=0, content=""
         if data.get("type") == "file" and int(data.get("size") or 0) == 0 and not data.get("content"):
             return "", bool(meta.get("from_cache")), "ok", False
+        # >1MB 文件 GitHub /contents 返回 size > 0 且 content 为空，标为截断/超限而非通用 error
+        if data.get("type") == "file" and int(data.get("size") or 0) > MAX_RAW_BYTES and not data.get("content"):
+            return "", bool(meta.get("from_cache")), "truncated", True
     return "", bool(meta.get("from_cache")), "error", False
 
 
@@ -478,14 +491,16 @@ def fetch_recursive_tree(
         if not isinstance(item, dict) or not item.get("path"):
             continue
         path_str = str(item["path"])
-        t = type_map.get(str(item.get("type") or "blob"), "file")
+        mode_str = str(item.get("mode") or "")
+        is_symlink_blob = mode_str == "120000"
+        t = "symlink" if is_symlink_blob else type_map.get(str(item.get("type") or "blob"), "file")
         sz = int(item.get("size") or 0)
         parts = path_str.split("/")
         if len(parts) == 1:
             root_entries.append({"name": parts[0], "type": t, "size": sz})
         elif len(parts) == 2:
             sub_trees.setdefault(parts[0], []).append({"name": parts[1], "type": t, "size": sz})
-        if t == "file":
+        if t == "file" and not is_symlink_blob:
             all_blobs.append({"path": path_str, "size": sz})
         elif t == "submodule" and len(parts) >= 2:
             # 保留深层 submodule 线索
@@ -500,7 +515,7 @@ def fetch_recursive_tree(
                 root_entries = [
                     {
                         "name": str(it["path"]),
-                        "type": type_map.get(str(it.get("type") or "blob"), "file"),
+                        "type": "symlink" if str(it.get("mode") or "") == "120000" else type_map.get(str(it.get("type") or "blob"), "file"),
                         "size": int(it.get("size") or 0),
                     }
                     for it in top_obj["tree"]

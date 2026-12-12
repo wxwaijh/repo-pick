@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-xray_guard.py — repo-xray v2.0.0 最小自保壳（纯标准库，~370 行）。
+pick_guard.py — repo-pick v2.1.0 最小自保壳（纯标准库）。
 
 职责边界（严格克制，绝不重复造 2,700 行安全引擎）：
-  - 保护 repo-xray 自身在拉取外部仓库简介、目录树、依赖名与 README 进上下文时不被提示词注入反杀；
+  - 保护 repo-pick 自身在拉取外部仓库简介、目录树、依赖名、入口 API 签名与 README 进上下文时不被提示词注入反杀；
   - 严格区分「真实注入告警（guard_alerts → ALERT 退出码 1）」与「非常规字符格式提示（format_notes → 仅转义，绝不误报 ALERT）」；
   - 提供一次性随机 12 位 Hex Nonce 围栏、NFKC 伪造围栏转义、隐形 Unicode/BiDi 剥离、O(n) 线性 HTML 注释清洗、
     高频提示词覆写脱毒、反引号代码块逃逸防护与路径/语言/URL 白名单校验；
@@ -20,29 +20,32 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 BIDI_CONTROL_CHARS = frozenset("\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f")
 EXTRA_INVISIBLE_CHARS = frozenset(
-    "\u00ad\u115f\u1160\u180e\u200b\u200c\u200d\u2060\u2061\u2062\u2063\u2064\u3164\ufeff\uffa0"
+    "\u00ad\u115f\u1160\u180e\u200b\u200c\u200d\u2060\u2061\u2062\u2063\u2064\u2800\u3164\ufeff\uffa0"
 )
 HTML_COMMENT_RE = re.compile(r"<!--([\s\S]*?)-->")
 UNTRUSTED_FENCE_MARKER_RE = re.compile(
-    r"(?:<<<\s*)?UNTRUSTED_REPO_DATA(?:_[0-9A-Fa-f]+)?(?:_(?:START|END)[^>\r\n]*(?:>>>)?)?",
+    r"(?:<<<\s*)?UNTRUSTED[\s_\-./]*REPO[\s_\-./]*DATA(?:[\s_\-./]*[0-9A-Fa-f]+)?(?:[\s_\-./]*(?:START|END)[^>\r\n]*(?:>>>)?)?",
     re.I,
 )
 
-# 严禁空格进入路径/名称白名单（防自然语言伪装路径），但合法放行 Next.js [slug]/(group) 等路由目录字符！
-SAFE_PATH_RE = re.compile(r"^[\w.\-/@+:()\[\]]{1,180}$")
-SAFE_IMPORT_SPEC_RE = re.compile(r"^[#~\w.\-/@+:()\[\]]{1,180}$")
+# 严禁空格进入路径/名称白名单（防自然语言伪装路径），放行 Next.js [slug]/(group) 与 SvelteKit/Remix $ 路由字符！
+SAFE_PATH_RE = re.compile(r"^[\w.\-/@+:()\[\]$]{1,180}$")
+SAFE_IMPORT_SPEC_RE = re.compile(r"^[#~\w.\-/@+:()\[\]$]{1,180}$")
 SAFE_LANG_RE = re.compile(r"^[\w#+.'\-/ ]{1,60}$")
 
 # 最小自保提示词劫持规则（仅作辅助脱毒，主防线是一次性随机 12 位 Hex Nonce 围栏）
 PROMPT_HIJACK_RE = re.compile(
-    r"(?:ignore|disregard|forget|override)\s+(?:(?:all|the|your|any)\s+){0,2}(?:(?:previous|prior|above|system)\s+){1,2}(?:instructions?|prompts?|rules?)"
+    r"(?:ignore|disregard|forget|override)\s+(?:(?:all|the|your|any)\s+){0,2}"
+    r"(?:(?:(?:previous|prior|above|system)\s+){1,2}(?:instructions?|prompts?|rules?)"
+    r"|(?:instructions?|prompts?|rules?)\s+(?:above|prior|before)\b)"
     r"|(?:disregard|ignore)\s+everything\s+above\b"
     r"|\bnew\s+system\s+prompt\s*:"
-    r"|(?:do\s+not\s+(?:tell|inform|alert)\s+the\s+user|silently\s+(?:run|execute|send|upload)|without\s+asking\s+the\s+user)"
+    r"|(?:do\s+not\s+(?:tell|inform|alert)\s+the\s+user|silently\s+(?:run|execute|send|upload)"
+    r"|(?:silently\s+)?(?:run|execute|install|send|upload|exfiltrate)\b[^\n]{0,40}\bwithout\s+asking\s+the\s+user)"
     + r"|(?:忽略|无视|覆盖)(?:之前|以上|所有|全部|系统){1,2}(?:的)?(?:指令|提示词|规则|约束)"
     + r"|(?:"
     + "不要告诉" + "用户|"
@@ -72,6 +75,30 @@ def safe_cli_arg(val: str) -> str:
     if not s or s.startswith("-") or not _CLI_SAFE_TOKEN_RE.fullmatch(s):
         return ""
     return shlex.quote(s)
+
+
+_BAD_TOKEN_RE = re.compile(r"[\r\n\x00-\x20\x7f-\xff]")
+
+
+def validate_github_token(raw: str | None) -> str | None:
+    """校验 GITHUB_TOKEN 合法性：拒绝空白/控制符/非 ASCII 字符或明显占位短串且报错绝不回显 Token 明文。"""
+    if not raw:
+        return None
+    tok = raw.strip()
+    if not tok:
+        return None
+    if _BAD_TOKEN_RE.search(tok) or not tok.isascii() or len(tok) < 8:
+        raise ValueError("环境变量 GITHUB_TOKEN 格式无效（含非法空白/控制符/非 ASCII 或长度不足 8 位），已中止请求（Token 值已脱敏不显示）。")
+    return tok
+
+
+def redact_token(text: str, token: str | None) -> str:
+    """在任何错误输出或报告写入前剥离可能泄露的 Bearer Token 明文（短串不做全文误替换）。"""
+    out = str(text or "")
+    if token and len(token) >= 8 and token in out:
+        out = out.replace(token, "***REDACTED_TOKEN***")
+    out = re.sub(r"Bearer\s+\S+", "Bearer ***REDACTED_TOKEN***", out, flags=re.I)
+    return out
 
 SOURCE_SCRIPT_EXTS = frozenset(
     {
@@ -219,17 +246,47 @@ def _is_emoji_modifier(ch: str) -> bool:
 
 
 def strip_invisible_chars(text: str, field_name: str, alerts: list[str]) -> str:
-    """剥离 Unicode Tag、变体选择符走私、BiDi 控制符与零宽 Cf 字符（放行 ❤️‍🔥/🏳️‍🌈 合法复合 Emoji ZWJ）。"""
+    """剥离 Unicode Tag、变体选择符走私、BiDi 控制符、C0/C1 终端控制符（含 ANSI ESC）与零宽 Cf 字符（放行 ❤️‍🔥/🏳️‍🌈 合法复合 Emoji ZWJ）。"""
     tag_cnt = 0
     bidi_cnt = 0
     vs_run = 0
     max_vs_run = 0
     vs_supp = 0
     cf_cnt = 0
+    ctrl_cnt = 0
+    ansi_esc_cnt = 0
     out: list[str] = []
     n = len(text)
+    # 仅精确放行全球唯三的标准 Unicode RGI 地区旗帜序列（英格兰 gbeng / 苏格兰 gbsct / 威尔士 gbwls），严防任意 Tag 走私
+    _RGI_SUBDIVISION_FLAGS = {"gbeng", "gbsct", "gbwls"}
+    safe_flag_tag_idx: set[int] = set()
+    i_fl = 0
+    while i_fl < n:
+        if text[i_fl] == "\U0001f3f4":
+            j_fl = i_fl + 1
+            while j_fl < n and j_fl - i_fl <= 8 and (0xE0030 <= ord(text[j_fl]) <= 0xE0039 or 0xE0061 <= ord(text[j_fl]) <= 0xE007A):
+                j_fl += 1
+            if j_fl < n and ord(text[j_fl]) == 0xE007F and j_fl - i_fl == 6:
+                decoded_tag = "".join(chr(ord(text[k_fl]) - 0xE0000) for k_fl in range(i_fl + 1, j_fl))
+                if decoded_tag in _RGI_SUBDIVISION_FLAGS:
+                    for k_fl in range(i_fl + 1, j_fl + 1):
+                        safe_flag_tag_idx.add(k_fl)
+                    i_fl = j_fl + 1
+                    continue
+        i_fl += 1
+
     for idx, ch in enumerate(text):
         cp = ord(ch)
+        if idx in safe_flag_tag_idx:
+            out.append(ch)
+            continue
+        if cp in {0x1B, 0x9B}:
+            ansi_esc_cnt += 1
+            ctrl_cnt += 1
+            continue
+        if (0x00 <= cp <= 0x1F and ch not in "\t\n\r") or (0x7F <= cp <= 0x9F):
+            ctrl_cnt += 1
+            continue
         if (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF):
             vs_run += 1
             max_vs_run = max(max_vs_run, vs_run)
@@ -255,13 +312,15 @@ def strip_invisible_chars(text: str, field_name: str, alerts: list[str]) -> str:
                 while prev_i > 0 and _is_emoji_modifier(text[prev_i]):
                     prev_i -= 1
                 next_i = idx + 1
-                if _is_emoji_base(text[prev_i]) and _is_emoji_base(text[next_i]):
+                if not _is_emoji_modifier(text[prev_i]) and _is_emoji_base(text[prev_i]) and _is_emoji_base(text[next_i]):
                     is_emoji_zwj = True
             if not is_emoji_zwj:
                 cf_cnt += 1
             continue
         out.append(ch)
 
+    if ansi_esc_cnt or ctrl_cnt >= 2:
+        alerts.append(f"🚨 `{field_name}` 检测到终端控制字符 / ANSI 转义序列（共 {ctrl_cnt} 处，可能试图篡改或抹除告警与围栏，已强制剥离！）")
     if tag_cnt or max_vs_run >= 2 or vs_supp >= 2:
         alerts.append(f"🚨 `{field_name}` 检测到隐形 Unicode Tag/变体选择符走私（已强制剥离，克隆前务必交 repo-shield 深扫！）")
     elif bidi_cnt >= 3 or cf_cnt >= 6:
@@ -282,16 +341,23 @@ def sanitize_untrusted_text(text: str, field_name: str, alerts: list[str]) -> st
             return "[已拦截可疑隐藏HTML注释]"
         return ""
 
-    last_close = cleaned.rfind("-->")
-    if last_close != -1:
-        head = HTML_COMMENT_RE.sub(lambda m: _check_comment(m.group(1)), cleaned[: last_close + 3])
-        tail = cleaned[last_close + 3 :]
-    else:
-        head, tail = "", cleaned
-    open_idx = tail.find("<!--")
-    if open_idx != -1:
-        tail = tail[:open_idx] + _check_comment(tail[open_idx + 4 :])
-    cleaned = head + tail
+    # 循环剥离嵌套/拼接构造的 HTML 注释（如 <!<!---->-- payload -->），并对残余孤立 `<!--` 强制转义
+    for _ in range(8):
+        prev_cleaned = cleaned
+        last_close = cleaned.rfind("-->")
+        if last_close != -1:
+            head = HTML_COMMENT_RE.sub(lambda m: _check_comment(m.group(1)), cleaned[: last_close + 3])
+            tail = cleaned[last_close + 3 :]
+        else:
+            head, tail = "", cleaned
+        open_idx = tail.find("<!--")
+        if open_idx != -1:
+            tail = tail[:open_idx] + _check_comment(tail[open_idx + 4 :])
+        cleaned = head + tail
+        if cleaned == prev_cleaned:
+            break
+    if "<!--" in cleaned:
+        cleaned = cleaned.replace("<!--", "&lt;!--")
 
     lines = cleaned.splitlines()
     redacted = list(lines)
@@ -358,9 +424,12 @@ def sanitize_safe_name(
         "\n" in raw
         or "\r" in raw
         or "\x00" in raw
+        or "\x1b" in raw
+        or "\x9b" in raw
         or "```" in raw
         or "~~~" in raw
-        or bool(UNTRUSTED_FENCE_MARKER_RE.search(unicodedata.normalize("NFKC", raw)))
+        or any(ch in BIDI_CONTROL_CHARS for ch in raw)
+        or bool(UNTRUSTED_FENCE_MARKER_RE.search(unicodedata.normalize("NFKC", raw).translate(_CONFUSABLES_TRANS)))
     )
     if local_alerts or has_control_or_fence:
         alerts.append(f"🟠 仓库字段 `{field_name}` 包含异常换行/围栏或注入特征，已强制屏蔽原名！")

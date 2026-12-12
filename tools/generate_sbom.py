@@ -27,6 +27,7 @@ from typing import Any
 from validate_skill import parse_frontmatter
 
 MAX_ZIP_ENTRY_BYTES = 10_000_000
+MAX_ZIP_TOTAL_BYTES = 50_000_000
 
 KNOWN_SPDX_IDS = frozenset(
     {
@@ -58,33 +59,55 @@ def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> byte
     return data
 
 
-_FORBIDDEN_RUNTIME_MODS = frozenset({"subprocess", "pty"})
+# 运行时零依赖技能允许导入的最小安全标准库白名单（显式拒绝 subprocess/pty/ctypes/pickle/marshal/multiprocessing/webbrowser/_posixsubprocess 等）
+ALLOWED_RUNTIME_STDLIB_MODS = frozenset(
+    {
+        "__future__", "argparse", "ast", "base64", "collections", "datetime", "functools",
+        "hashlib", "html", "io", "itertools", "json", "math", "os", "pathlib", "posixpath", "re",
+        "secrets", "shlex", "shutil", "stat", "string", "sys", "tempfile", "textwrap",
+        "time", "tokenize", "typing", "unicodedata", "urllib", "uuid", "warnings",
+    }
+)
+_FORBIDDEN_RUNTIME_MODS = frozenset(
+    {"subprocess", "pty", "multiprocessing", "ctypes", "runpy", "pickle", "marshal", "webbrowser", "_posixsubprocess", "importlib"}
+)
 _OS_EXEC_ATTRS_SBOM = frozenset({"system", "popen", "startfile"})
 
 
-def _extract_imports_and_forbidden_calls(py_source: str, filename: str) -> tuple[set[str], list[str]]:
-    """AST 静态解析全部顶层/动态 import，严格校验运行时脚本不调用 subprocess/pty/os.system/spawn/动态非常量导入。"""
+def _extract_imports_and_forbidden_calls(py_source: str, filename: str, *, enforce_stdlib_allowlist: bool = True) -> tuple[set[str], list[str]]:
+    """AST 静态解析全部顶层/动态 import，采用白名单 + 反射禁令做语法级安全门禁（防误引入子进程/FFI/反序列化）。"""
     tree = ast.parse(py_source, filename=filename)
     imports: set[str] = set()
     forbidden: list[str] = []
     os_aliases: set[str] = {"os", "posix", "nt"}
+    builtins_aliases: set[str] = {"builtins"}
+    sys_aliases: set[str] = {"sys"}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.Name) and node.id == "__builtins__":
+            forbidden.append(f"{filename}: 禁止访问 __builtins__ 反射绕过")
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0].strip()
                 if top:
                     imports.add(top)
+                    local = alias.asname or top
                     if top in {"os", "posix", "nt"}:
-                        os_aliases.add(alias.asname or top)
-                    if top in _FORBIDDEN_RUNTIME_MODS:
+                        os_aliases.add(local)
+                    elif top == "builtins":
+                        builtins_aliases.add(local)
+                    elif top == "sys":
+                        sys_aliases.add(local)
+                    if top in _FORBIDDEN_RUNTIME_MODS or (top.startswith("_") and top != "__future__"):
                         forbidden.append(f"{filename}: 禁止导入 {top}")
         elif isinstance(node, ast.ImportFrom):
             if node.level == 0 and node.module:
                 top = node.module.split(".", 1)[0].strip()
                 if top:
                     imports.add(top)
-                    if top in _FORBIDDEN_RUNTIME_MODS:
+                    if any(a.name == "*" for a in node.names):
+                        forbidden.append(f"{filename}: 禁止通配导入 from {node.module} import *")
+                    if top in _FORBIDDEN_RUNTIME_MODS or (top.startswith("_") and top != "__future__"):
                         forbidden.append(f"{filename}: 禁止从 {top} 导入")
                     if top in {"os", "posix", "nt"}:
                         for a in node.names:
@@ -94,29 +117,72 @@ def _extract_imports_and_forbidden_calls(py_source: str, filename: str) -> tuple
                         for a in node.names:
                             if a.name in {"create_subprocess_shell", "create_subprocess_exec"}:
                                 forbidden.append(f"{filename}: 禁止导入 asyncio.{a.name}")
+                    if top == "builtins":
+                        for a in node.names:
+                            if a.name in {"__import__", "exec", "eval"}:
+                                forbidden.append(f"{filename}: 禁止从 builtins 导入 {a.name}")
+                    if top == "sys":
+                        for a in node.names:
+                            if a.name == "modules":
+                                forbidden.append(f"{filename}: 禁止从 sys 导入 modules 反射表")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in {
+                "__import__", "create_subprocess_shell", "create_subprocess_exec",
+                "__subclasses__", "f_builtins", "__dict__", "__globals__", "f_globals",
+                "gi_frame", "cr_frame", "ag_frame", "__getattribute__", "__code__",
+            }:
+                forbidden.append(f"{filename}: 禁止访问 {node.attr}")
+            elif node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id in sys_aliases:
+                forbidden.append(f"{filename}: 禁止访问 sys.modules 反射表")
+            elif isinstance(node.value, ast.Name):
+                if node.value.id in os_aliases and (
+                    node.attr in _OS_EXEC_ATTRS_SBOM or node.attr.startswith(("exec", "spawn", "posix_spawn"))
+                ):
+                    forbidden.append(f"{filename}: 禁止访问 {node.value.id}.{node.attr}")
+                elif node.value.id in builtins_aliases and node.attr in {"exec", "eval", "__import__"}:
+                    forbidden.append(f"{filename}: 禁止访问 {node.value.id}.{node.attr}")
+            elif node.attr in _OS_EXEC_ATTRS_SBOM or node.attr.startswith(("execl", "execv", "spawn", "posix_spawn")):
+                forbidden.append(f"{filename}: 禁止链式访问危险执行属性 .{node.attr}")
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
-                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    top = node.args[0].value.split(".", 1)[0].strip()
-                    imports.add(top)
-                    if top in _FORBIDDEN_RUNTIME_MODS:
-                        forbidden.append(f"{filename}: 禁止动态 __import__({top!r})")
-                else:
-                    forbidden.append(f"{filename}: 禁止非常量动态 __import__（无法静态认证零依赖）")
-            elif isinstance(node.func, ast.Attribute):
-                if node.func.attr == "import_module":
+            if isinstance(node.func, ast.Name):
+                if node.func.id == "__import__":
                     if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                         top = node.args[0].value.split(".", 1)[0].strip()
                         imports.add(top)
-                        if top in _FORBIDDEN_RUNTIME_MODS:
-                            forbidden.append(f"{filename}: 禁止动态 import_module({top!r})")
+                        if top in _FORBIDDEN_RUNTIME_MODS or top.startswith("_"):
+                            forbidden.append(f"{filename}: 禁止动态 __import__({top!r})")
                     else:
-                        forbidden.append(f"{filename}: 禁止非常量动态 import_module（无法静态认证零依赖）")
-                if node.func.attr in {"create_subprocess_shell", "create_subprocess_exec"}:
-                    forbidden.append(f"{filename}: 禁止调用 {node.func.attr}")
-                if isinstance(node.func.value, ast.Name) and node.func.value.id in os_aliases:
-                    if node.func.attr in _OS_EXEC_ATTRS_SBOM or node.func.attr.startswith(("exec", "spawn", "posix_spawn")):
-                        forbidden.append(f"{filename}: 禁止调用 {node.func.value.id}.{node.func.attr}")
+                        forbidden.append(f"{filename}: 禁止非常量动态 __import__（无法静态认证零依赖）")
+                elif node.func.id in {"exec", "eval", "vars", "globals", "locals"}:
+                    forbidden.append(f"{filename}: 禁止调用 {node.func.id}()")
+                elif node.func.id == "getattr" and node.args:
+                    attr_arg = node.args[1] if len(node.args) >= 2 else None
+                    if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)):
+                        forbidden.append(f"{filename}: 禁止非常量 getattr() 动态反射")
+                    else:
+                        av = attr_arg.value
+                        if (
+                            av in _OS_EXEC_ATTRS_SBOM
+                            or av in {"__import__", "exec", "eval", "modules"}
+                            or av.startswith(("execl", "execv", "spawn", "posix_spawn"))
+                        ):
+                            forbidden.append(f"{filename}: 禁止通过 getattr(..., {av!r}) 反射执行")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    top = node.args[0].value.split(".", 1)[0].strip()
+                    imports.add(top)
+                    if top in _FORBIDDEN_RUNTIME_MODS or top.startswith("_"):
+                        forbidden.append(f"{filename}: 禁止动态 import_module({top!r})")
+                else:
+                    forbidden.append(f"{filename}: 禁止非常量动态 import_module（无法静态认证零依赖）")
+
+    if enforce_stdlib_allowlist:
+        std_known = set(sys.stdlib_module_names) | {"__future__"}
+        for imp in sorted(imports):
+            if imp in std_known and imp not in ALLOWED_RUNTIME_STDLIB_MODS and imp not in _FORBIDDEN_RUNTIME_MODS:
+                forbidden.append(f"{filename}: 导入了非白名单标准库模块 `{imp}`（请人工复核后列入 ALLOWED_RUNTIME_STDLIB_MODS）")
     return imports, forbidden
 
 
@@ -178,11 +244,15 @@ def build_cyclonedx_sbom(
     local_modules: set[str] = set()
     skill_md_from_zip: str | None = None
 
+    total_uncompressed = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in sorted(zf.infolist(), key=lambda i: i.filename):
             if info.is_dir():
                 continue
             raw = _read_zip_member_bounded(zf, info)
+            total_uncompressed += len(raw)
+            if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
+                raise ValueError(f"ZIP 总解压体积超过最大允许上限 {MAX_ZIP_TOTAL_BYTES} B")
             fsha = hashlib.sha256(raw).hexdigest()
             norm_name = info.filename.replace("\\", "/")
             if norm_name == "SKILL.md":
@@ -190,9 +260,11 @@ def build_cyclonedx_sbom(
             p = PurePosixPath(norm_name)
             if p.suffix.lower() == ".py":
                 py_sources[norm_name] = raw.decode("utf-8")
-                local_modules.add(p.stem)
-                if p.name == "__init__.py" and len(p.parts) >= 2:
-                    local_modules.add(p.parts[-2])
+                # 仅承认 scripts/ 下的 .py 为合法本地模块，防 templates/yaml.py 冒充本地模块绕过第三方检测
+                if p.parts and p.parts[0] == "scripts":
+                    local_modules.add(p.stem)
+                    if p.name == "__init__.py" and len(p.parts) >= 2:
+                        local_modules.add(p.parts[-2])
             components.append(
                 {
                     "type": "file",
@@ -260,7 +332,7 @@ def build_cyclonedx_sbom(
                 "components": [
                     {
                         "type": "application",
-                        "name": "repo-xray/tools/generate_sbom.py",
+                        "name": "repo-pick/tools/generate_sbom.py",
                         "version": version,
                     }
                 ]
@@ -274,7 +346,7 @@ def build_cyclonedx_sbom(
                 "licenses": [license_entry],
                 "hashes": [{"alg": "SHA-256", "content": zip_sha256}],
                 "properties": [
-                    {"name": "runtime:python_stdlib_baseline", "value": f"{sys.version_info.major}.{sys.version_info.minor}"},
+                    {"name": "runtime:python_stdlib_baseline", "value": "python3-stdlib"},
                     {"name": "runtime:ast_scanned_python_files", "value": str(len(py_sources))},
                     {"name": "runtime:ast_verified_third_party_dependencies", "value": str(len(third_party))},
                     {"name": "artifact:filename", "value": zip_path.name},

@@ -46,14 +46,16 @@ jobs:
         run: python -B tools/run_security_eval.py
       - name: Build dual WorkBuddy ZIPs, verify parity & generate AST-verified CycloneDX 1.5 SBOMs
         shell: bash
+        env:
+          SOURCE_DATE_EPOCH: "1700000000"
         run: |
           python -B tools/build_workbuddy_zips.py --out-dir dist
-          python -B tools/validate_skill.py skills/repo-xray --zip dist/repo-xray-workbuddy.zip
+          python -B tools/validate_skill.py skills/repo-pick --zip dist/repo-pick-workbuddy.zip
           python -B tools/validate_skill.py skills/repo-shield --zip dist/repo-shield-workbuddy.zip
-          python -B tools/generate_sbom.py --zip dist/repo-xray-workbuddy.zip --skill-dir skills/repo-xray --out dist/repo-xray.cdx.json
+          python -B tools/generate_sbom.py --zip dist/repo-pick-workbuddy.zip --skill-dir skills/repo-pick --out dist/repo-pick.cdx.json
           python -B tools/generate_sbom.py --zip dist/repo-shield-workbuddy.zip --skill-dir skills/repo-shield --out dist/repo-shield.cdx.json
       - name: Self-scan both skills with repo-shield for zero false positives
         shell: bash
         run: |
-          python -B skills/repo-shield/scripts/repo_safety.py skills/repo-xray --strict
+          python -B skills/repo-shield/scripts/repo_safety.py skills/repo-pick --strict
           python -B skills/repo-shield/scripts/repo_safety.py skills/repo-shield --strict
