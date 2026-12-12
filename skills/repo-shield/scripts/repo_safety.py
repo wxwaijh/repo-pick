@@ -723,18 +723,30 @@ def scan_remote_repo_artifacts(
     }
 
 
-def _symlink_escapes_safely(entry: Path, root_resolved: Path, *, max_hops: int = 16) -> tuple[bool, Path | None]:
+def _symlink_escapes_safely(
+    entry: Path,
+    root_resolved: Path,
+    *,
+    max_hops: int = 16,
+    alt_root_abs: Path | None = None,
+) -> tuple[bool, Path | None]:
     """
     纯用户态【从左至右逐段求值】符号链接/目录联接解析状态机（总跳数上限 16，彻底禁绝 os.path.normpath 提前词法消解 `hop/..`）：
       - 维护 `resolved_parts` 不变式：其中每一前缀段均已通过 `lstat` 确认非软链，且所有非末尾段均经 `os.lstat` 确认为 `S_ISDIR` 真实物理目录；
       - 遇到 `..` 仅在已验证物理目录上出栈（若已达 `root_resolved` 顶层立即 fail-closed 返回 `(True, None)`，杜绝出仓再折返）；
-      - 遇到软链立即 `os.readlink` 拦截 UNC/NT 设备路径/盘符越界，并将未消解的原始分段前置拼入 `tokens`，与 OS 内核 `path_resolution(7)` 语义完全一致；
+      - 遇到软链立即 `os.readlink` 拦截 UNC/NT 设备路径/盘符越界（兼容 Windows 本地盘符扩展前缀 `\\\\?\\C:\\` 与 8.3 短路径 `RUNNER~1`），并将未消解的原始分段前置拼入 `tokens`；
       - 彻底封死 `package.json -> target/box/hop/../package.json` 诱饵调包 RCE 与 `hop -> /etc` 二跳 `..` 逃逸。
     """
     try:
         rel_init = entry.relative_to(root_resolved) if entry.is_absolute() else entry
     except ValueError:
-        return True, None
+        if alt_root_abs is not None and entry.is_absolute():
+            try:
+                rel_init = entry.relative_to(alt_root_abs)
+            except ValueError:
+                return True, None
+        else:
+            return True, None
     tokens: list[str] = [p for p in rel_init.parts if p not in {"", "."}]
     if len(tokens) > 512:
         return True, None
@@ -742,6 +754,11 @@ def _symlink_escapes_safely(entry: Path, root_resolved: Path, *, max_hops: int =
     hops = 0
     visited_states: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
     root_parts_cmp = tuple(p.lower() for p in root_resolved.parts) if os.name == "nt" else root_resolved.parts
+    allowed_roots = [root_parts_cmp]
+    if alt_root_abs is not None:
+        alt_cmp = tuple(p.lower() for p in alt_root_abs.parts) if os.name == "nt" else alt_root_abs.parts
+        if alt_cmp not in allowed_roots:
+            allowed_roots.append(alt_cmp)
 
     while tokens:
         seg = tokens.pop(0)
@@ -767,6 +784,9 @@ def _symlink_escapes_safely(entry: Path, root_resolved: Path, *, max_hops: int =
                 raw_tgt = os.readlink(cur_cand)
             except OSError:
                 return True, None
+            # Windows 本地符号链接/Junction readlink 常返回 \\?\C:\... 或 \??\C:\... 本地盘符前缀（严禁放行 \\?\UNC\ 或设备名）
+            if os.name == "nt" and re.match(r"^(?:\\\\\?\\|\\\?\?\\)[A-Za-z]:[\\/]", raw_tgt):
+                raw_tgt = raw_tgt[4:]
             low_tgt = raw_tgt.lower()
             if (
                 not raw_tgt
@@ -779,9 +799,14 @@ def _symlink_escapes_safely(entry: Path, root_resolved: Path, *, max_hops: int =
             if is_abs_tgt:
                 tgt_parts_raw = list(Path(raw_tgt).parts)
                 tgt_parts_cmp = tuple(p.lower() for p in tgt_parts_raw) if os.name == "nt" else tuple(tgt_parts_raw)
-                if len(tgt_parts_cmp) < len(root_parts_cmp) or tgt_parts_cmp[: len(root_parts_cmp)] != root_parts_cmp:
+                matched_root_len: int | None = None
+                for rp in allowed_roots:
+                    if len(tgt_parts_cmp) >= len(rp) and tgt_parts_cmp[: len(rp)] == rp:
+                        matched_root_len = len(rp)
+                        break
+                if matched_root_len is None:
                     return True, None
-                new_segs = [s for s in tgt_parts_raw[len(root_parts_cmp) :] if s not in {"", "."}]
+                new_segs = [s for s in tgt_parts_raw[matched_root_len:] if s not in {"", "."}]
                 resolved_parts = []
             else:
                 raw_norm_sep = raw_tgt.replace("\\", "/") if os.name == "nt" else raw_tgt
@@ -812,6 +837,7 @@ def _dir_contains_source_files(
     *,
     include_configs: bool = False,
     root_resolved: Path | None = None,
+    alt_root_abs: Path | None = None,
     escaping_symlinks: list[str] | None = None,
 ) -> tuple[bool, bool]:
     """受控检查被忽略/排除目录中是否含可执行源码、高危配置或越界符号链接（发现源码后继续在预算内查完软链，不早退漏检）。"""
@@ -830,7 +856,7 @@ def _dir_contains_source_files(
                 return found_code, True
             if is_symlink_or_junction(entry):
                 if root_resolved is not None and escaping_symlinks is not None:
-                    esc, _ = _symlink_escapes_safely(entry, root_resolved)
+                    esc, _ = _symlink_escapes_safely(entry, root_resolved, alt_root_abs=alt_root_abs)
                     if esc:
                         try:
                             escaping_symlinks.append(entry.relative_to(root_resolved).as_posix())
@@ -1026,6 +1052,7 @@ def scan_local_directory(
         raise ValueError(f"目标路径本身为符号链接/目录联接，出于安全边界拒绝扫描：{target_dir}")
     if not target_dir.is_dir():
         raise FileNotFoundError(f"目标目录不存在：{target_dir}")
+    raw_target_abs = Path(os.path.abspath(str(target_dir)))
     root_resolved = target_dir.resolve()
     extra_excludes = _validate_and_normalize_excludes(exclude_dirs)
     scanned_commit, git_head_reason = _read_local_git_head_with_reason(root_resolved)
@@ -1132,7 +1159,7 @@ def scan_local_directory(
             if is_symlink_or_junction(entry):
                 skipped_symlinks += 1
                 rel_sym = entry.relative_to(root_resolved).as_posix()
-                escapes, resolved_sym = _symlink_escapes_safely(entry, root_resolved)
+                escapes, resolved_sym = _symlink_escapes_safely(entry, root_resolved, alt_root_abs=raw_target_abs)
                 if escapes:
                     add_finding(
                         findings,
@@ -1144,8 +1171,9 @@ def scan_local_directory(
                 elif resolved_sym is not None and resolved_sym.is_file():
                     sym_file_parts = resolved_sym.relative_to(root_resolved).parts
                     sym_file_posix = resolved_sym.relative_to(root_resolved).as_posix()
-                    if any(seg in IGNORED_DIRS for seg in sym_file_parts) or any(
-                        sym_file_posix == ex or sym_file_posix.startswith(ex + "/") for ex in extra_excludes
+                    sym_file_low = sym_file_posix.lower()
+                    if any(seg.lower() in IGNORED_DIRS for seg in sym_file_parts) or any(
+                        sym_file_low == ex.lower() or sym_file_low.startswith(ex.lower() + "/") for ex in extra_excludes
                     ):
                         add_finding(
                             findings,
@@ -1159,11 +1187,12 @@ def scan_local_directory(
                     # P0-01: 仓内目录符号链接若指向 IGNORED_DIRS / extra_excludes 或冒充优先配置目录，绝不盲目 pass 形成扫描黑洞！
                     sym_rel_parts = resolved_sym.relative_to(root_resolved).parts
                     sym_rel_posix = resolved_sym.relative_to(root_resolved).as_posix()
+                    sym_rel_low_target = sym_rel_posix.lower()
                     rel_sym_low = rel_sym.lower()
                     rel_sym_slash = f"/{rel_sym_low}/"
                     hits_ignored_or_excluded = (
-                        any(seg in IGNORED_DIRS for seg in sym_rel_parts)
-                        or any(sym_rel_posix == ex or sym_rel_posix.startswith(ex + "/") for ex in extra_excludes)
+                        any(seg.lower() in IGNORED_DIRS for seg in sym_rel_parts)
+                        or any(sym_rel_low_target == ex.lower() or sym_rel_low_target.startswith(ex.lower() + "/") for ex in extra_excludes)
                     )
                     priority_roots = {p.split("/", 1)[0] for p in PRIORITY_DIR_PREFIXES}
                     hits_priority_alias = (
@@ -1200,6 +1229,7 @@ def scan_local_directory(
                         entry,
                         include_configs=True,
                         root_resolved=root_resolved,
+                        alt_root_abs=raw_target_abs,
                         escaping_symlinks=ignored_escaping_symlinks,
                     )
                     if found_scannable or hit_cap:
@@ -1217,7 +1247,7 @@ def scan_local_directory(
                     if entry.name == "node_modules":
                         nm_bin = entry / ".bin"
                         if is_symlink_or_junction(nm_bin):
-                            esc_b, _ = _symlink_escapes_safely(nm_bin, root_resolved)
+                            esc_b, _ = _symlink_escapes_safely(nm_bin, root_resolved, alt_root_abs=raw_target_abs)
                             add_finding(
                                 findings,
                                 "HIGH",
@@ -1241,7 +1271,7 @@ def scan_local_directory(
                                 bin_items = []
                             for b_item in bin_items:
                                 if is_symlink_or_junction(b_item):
-                                    esc_bi, res_bi = _symlink_escapes_safely(b_item, root_resolved)
+                                    esc_bi, res_bi = _symlink_escapes_safely(b_item, root_resolved, alt_root_abs=raw_target_abs)
                                     if esc_bi:
                                         ignored_escaping_symlinks.append(b_item.relative_to(root_resolved).as_posix())
                                     elif res_bi is not None and res_bi.is_file():
@@ -1252,6 +1282,7 @@ def scan_local_directory(
                         found_code, hit_cap = _dir_contains_source_files(
                             entry,
                             root_resolved=root_resolved,
+                            alt_root_abs=raw_target_abs,
                             escaping_symlinks=ignored_escaping_symlinks,
                         )
                         if found_code:
@@ -1263,6 +1294,7 @@ def scan_local_directory(
                             entry,
                             max_probe=80,
                             root_resolved=root_resolved,
+                            alt_root_abs=raw_target_abs,
                             escaping_symlinks=ignored_escaping_symlinks,
                         )
                     continue
@@ -1303,7 +1335,7 @@ def scan_local_directory(
         nonlocal skipped_oversized_priority, skipped_oversized_source
         nonlocal skipped_binary_or_other, skipped_read_errors, config_doc_count, source_script_count
         # 全程使用纯用户态逐分量词法解析验证非软链且在仓内，绝不对未验路径调用 OS fp.resolve()
-        esc_s, resolved = _symlink_escapes_safely(fp, root_resolved)
+        esc_s, resolved = _symlink_escapes_safely(fp, root_resolved, alt_root_abs=raw_target_abs)
         if esc_s or resolved is None or not resolved.is_file():
             return
         rel = alias_rel if alias_rel is not None else resolved.relative_to(root_resolved).as_posix()
@@ -1406,7 +1438,7 @@ def scan_local_directory(
             continue
         raw_cand = root_resolved / ref
         has_sym_comp = _path_has_symlink_component(root_resolved, ref)
-        esc, cand = _symlink_escapes_safely(raw_cand, root_resolved)
+        esc, cand = _symlink_escapes_safely(raw_cand, root_resolved, alt_root_abs=raw_target_abs)
         if esc or cand is None:
             if has_sym_comp:
                 skipped_unresolved_symlinks += 1
