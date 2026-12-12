@@ -19,7 +19,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-from validate_skill import _is_symlink_or_junction, validate_skill_dir, validate_zip
+from validate_skill import _is_symlink_or_junction, normalize_pack_bytes, validate_skill_dir, validate_zip
 
 IGNORED_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
@@ -56,13 +56,16 @@ def build_zip(skill_dir: Path, out_zip: Path) -> list[str]:
                 continue
             arcname = rel.as_posix()
             if fixed_dt is not None:
-                zinfo = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
-                zinfo.create_system = 3  # 固定 POSIX 标识，保证 Windows 与 Linux 构建出完全一致的 ZIP SHA-256
-                zinfo.compress_type = zipfile.ZIP_DEFLATED
-                zinfo.external_attr = 0o100644 << 16
-                zf.writestr(zinfo, file_path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                entry_dt = fixed_dt
             else:
-                zf.write(file_path, arcname=arcname)
+                mt = dt.datetime.fromtimestamp(file_path.stat().st_mtime, tz=dt.timezone.utc)
+                entry_dt = (1980, 1, 1, 0, 0, 0) if mt.year < 1980 else (mt.year, mt.month, mt.day, mt.hour, mt.minute, mt.second)
+            zinfo = zipfile.ZipInfo(filename=arcname, date_time=entry_dt)
+            zinfo.create_system = 3  # 始终固定 POSIX 标识与 0644 权限，保证 Windows 与 Linux 产物完全一致
+            zinfo.compress_type = zipfile.ZIP_DEFLATED
+            zinfo.external_attr = 0o100644 << 16
+            payload = normalize_pack_bytes(arcname, file_path.read_bytes())
+            zf.writestr(zinfo, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
             packed.append(arcname)
     return packed
 

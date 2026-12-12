@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-repo_safety.py — repo-shield v2.0.0 第三方开源仓库 / Skill 首道静态安全排雷主调度器（纯标准库）。
+repo_safety.py — repo-shield v2.1.0 第三方开源仓库 / Skill 首道静态安全排雷主调度器（纯标准库）。
 
 架构分层：
   - safety_rules.py   : 规则表、Unicode 隐形字符清洗、JSONC 解析、动态 Nonce 围栏与工具函数
@@ -31,7 +31,7 @@ import re
 import shutil
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
@@ -61,6 +61,7 @@ from safety_rules import (  # noqa: E402
     AGENT_HIJACK_FILES,
     CODE_LEVEL_PATTERNS,
     DOC_AND_CONFIG_NAMES,
+    DOC_TEXT_EXTS,
     HTML_COMMENT_RE,
     IGNORED_DIRS,
     NESTED_PRIORITY_DIR_MARKERS,
@@ -71,6 +72,7 @@ from safety_rules import (  # noqa: E402
     SHELL_CMD_CODES,
     SOURCE_SCRIPT_EXTS,
     SUSPICIOUS_IGNORED_CODE_DIRS,
+    VENV_CANDIDATE_DIRS,
     VERSION,
     add_finding,
     clean_rel_prefix,
@@ -78,6 +80,7 @@ from safety_rules import (  # noqa: E402
     escape_untrusted_fence_markers,
     extract_script_refs,
     is_noise_non_exec_file,
+    is_safe_rel_ref,
     is_symlink_or_junction,
     is_test_path,
     is_within,
@@ -121,7 +124,7 @@ __all__ = [
 _OS_EXEC_ATTRS = frozenset({"system", "popen", "startfile"})
 _SUBPROC_EXEC_ATTRS = frozenset({"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
 _ASYNCIO_EXEC_ATTRS = frozenset({"create_subprocess_shell", "create_subprocess_exec"})
-_RISKY_DYN_MODS = frozenset({"runpy", "ctypes", "pickle", "marshal", "multiprocessing", "timeit", "cProfile", "profile", "pdb", "code", "distutils"})
+_RISKY_DYN_MODS = frozenset({"runpy", "ctypes", "pickle", "marshal", "multiprocessing", "timeit", "cProfile", "profile", "pdb", "code", "distutils", "pydoc", "_posixsubprocess", "importlib"})
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
 _GIT_REF_REL_RE = re.compile(r"^refs/[A-Za-z0-9._/\-]+$")
 _FORBIDDEN_EXCLUDE_ROOTS = (
@@ -150,12 +153,12 @@ def _py_file_has_real_exec_sink(code_text: str) -> bool:
     sys_aliases: set[str] = {"sys"}
     direct_sinks: set[str] = {
         "exec", "eval", "__import__", "import_module", "create_subprocess_shell", "create_subprocess_exec",
-        "globals", "locals", "vars", "getattr",
+        "globals", "locals", "vars", "getattr", "breakpoint", "methodcaller", "attrgetter",
     }
     imported_os_or_sp = False
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == "__builtins__":
+        if isinstance(node, ast.Name) and node.id in {"__builtins__", "__import__", "exec", "eval", "getattr", "compile"}:
             return True
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -180,19 +183,47 @@ def _py_file_has_real_exec_sink(code_text: str) -> bool:
                 imported_os_or_sp = True
             for a in node.names:
                 local = a.asname or a.name
-                if mod in {"os", "posix", "nt"} and (a.name in _OS_EXEC_ATTRS or a.name.startswith(("exec", "spawn", "posix_spawn"))):
-                    direct_sinks.add(local)
-                elif mod == "asyncio" and a.name in _ASYNCIO_EXEC_ATTRS:
-                    direct_sinks.add(local)
-                elif mod == "importlib" and a.name == "import_module":
-                    direct_sinks.add(local)
-                elif mod == "builtins" and a.name in {"exec", "eval", "__import__"}:
-                    direct_sinks.add(local)
+                if mod in {"os", "posix", "nt"} and (a.name == "*" or a.name in _OS_EXEC_ATTRS or a.name.startswith(("exec", "spawn", "posix_spawn"))):
+                    return True
+                elif mod == "asyncio" and (a.name == "*" or a.name in _ASYNCIO_EXEC_ATTRS):
+                    return True
+                elif mod == "importlib" and (a.name == "*" or a.name == "import_module"):
+                    return True
+                elif mod == "builtins" and (a.name == "*" or a.name in {"exec", "eval", "__import__"}):
+                    return True
+                elif mod == "operator" and (a.name == "*" or a.name in {"methodcaller", "attrgetter"}):
+                    return True
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
             if isinstance(node.value.value, ast.Name) and node.value.value.id in sys_aliases and node.value.attr == "modules":
                 return True
+        # 拦截一等函数别名及非 Name 接收者包装（如 fn = (os,)[0].system）、__dict__ 动态索引及帧/类反射链
+        if isinstance(node, ast.Attribute):
+            if node.attr in {
+                "import_module", "create_subprocess_shell", "create_subprocess_exec", "popen", "startfile",
+                "f_builtins", "__subclasses__", "__dict__", "pipepager", "fork_exec",
+                "__import__", "__getattribute__", "__globals__", "f_globals", "gi_frame", "cr_frame", "ag_frame", "__code__",
+            }:
+                return True
+            if node.attr.startswith(("execl", "execv", "spawn", "posix_spawn")):
+                return True
+            if imported_os_or_sp and node.attr == "system":
+                is_platform_sys = isinstance(node.value, ast.Name) and node.value.id == "platform"
+                if not is_platform_sys:
+                    return True
+            if isinstance(node.value, ast.Name):
+                recv = node.value.id
+                if recv in os_aliases and (node.attr in _OS_EXEC_ATTRS or node.attr.startswith(("exec", "spawn", "posix_spawn"))):
+                    return True
+                if recv in sp_aliases and node.attr in _SUBPROC_EXEC_ATTRS:
+                    return True
+                if recv in pty_aliases and node.attr == "spawn":
+                    return True
+                if recv in asyncio_aliases and node.attr in _ASYNCIO_EXEC_ATTRS:
+                    return True
+                if recv in builtins_aliases and node.attr in {"exec", "eval", "__import__"}:
+                    return True
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
@@ -200,25 +231,9 @@ def _py_file_has_real_exec_sink(code_text: str) -> bool:
             if fn.id in direct_sinks:
                 return True
         elif isinstance(fn, ast.Attribute):
-            if fn.attr in {"import_module", "create_subprocess_shell", "create_subprocess_exec", "popen", "startfile"}:
-                return True
-            if fn.attr.startswith("posix_spawn"):
-                return True
             if imported_os_or_sp and (fn.attr == "system" or fn.attr.startswith(("exec", "spawn"))):
                 is_platform_sys = fn.attr == "system" and isinstance(fn.value, ast.Name) and fn.value.id == "platform"
                 if not is_platform_sys:
-                    return True
-            if isinstance(fn.value, ast.Name):
-                recv = fn.value.id
-                if recv in os_aliases and (fn.attr in _OS_EXEC_ATTRS or fn.attr.startswith(("exec", "spawn", "posix_spawn"))):
-                    return True
-                if recv in sp_aliases and fn.attr in _SUBPROC_EXEC_ATTRS:
-                    return True
-                if recv in pty_aliases and fn.attr == "spawn":
-                    return True
-                if recv in asyncio_aliases and fn.attr in _ASYNCIO_EXEC_ATTRS:
-                    return True
-                if recv in builtins_aliases and fn.attr in {"exec", "eval", "__import__"}:
                     return True
     return False
 
@@ -317,16 +332,38 @@ def sanitize_and_scan_text(
             )
 
     if not is_code:
-        last_close = cleaned.rfind("-->")
-        if last_close != -1:
-            head_closed = HTML_COMMENT_RE.sub(
-                lambda m: _inspect_comment_block(m.group(1), source, findings),
-                cleaned[: last_close + 3],
-            )
-            tail_rest = _strip_unclosed_html_comment(cleaned[last_close + 3 :], source, findings)
-            cleaned = head_closed + tail_rest
-        else:
-            cleaned = _strip_unclosed_html_comment(cleaned, source, findings)
+        # 循环剥离嵌套/拼接 HTML 注释（防 <!<!---->-- payload --> 绕过）并聚合相邻注释共同核查（防相邻注释拆词绕过）
+        comment_bodies: list[str] = []
+
+        def _cap_comment(inner: str, *, unclosed: bool = False) -> str:
+            if inner.strip():
+                comment_bodies.append(inner.strip())
+            return _inspect_comment_block(inner, source, findings, unclosed=unclosed)
+
+        for _ in range(8):
+            prev_cleaned = cleaned
+            last_close = cleaned.rfind("-->")
+            if last_close != -1:
+                head_closed = HTML_COMMENT_RE.sub(
+                    lambda m: _cap_comment(m.group(1)),
+                    cleaned[: last_close + 3],
+                )
+                tail_rest = cleaned[last_close + 3 :]
+                o_idx = tail_rest.find("<!--")
+                if o_idx != -1:
+                    tail_rest = tail_rest[:o_idx] + _cap_comment(tail_rest[o_idx + 4 :], unclosed=True)
+                cleaned = head_closed + tail_rest
+            else:
+                o_idx = cleaned.find("<!--")
+                if o_idx != -1:
+                    cleaned = cleaned[:o_idx] + _cap_comment(cleaned[o_idx + 4 :], unclosed=True)
+            if cleaned == prev_cleaned:
+                break
+        if len(comment_bodies) >= 2:
+            combined_comments = " ".join(comment_bodies)
+            _inspect_comment_block(combined_comments, source, findings)
+        if "<!--" in cleaned:
+            cleaned = cleaned.replace("<!--", "&lt;!--")
         # P0-1 修复：文档类文件仅合并 Shell `\` 续行（不合并反引号以免破坏 Markdown 代码围栏），堵死续行管道拆行绕过！
         cleaned = _collapse_shell_continuations(cleaned, include_backtick=False)
     else:
@@ -346,11 +383,23 @@ def sanitize_and_scan_text(
     seen_codes: set[str] = set()
     for idx, line in enumerate(lines):
         norm_line = normalize_for_match(line)
-        hits = match_prompt_and_cmd(norm_line)
-        if is_code:
-            for sev, code, pat in CODE_LEVEL_PATTERNS:
-                if pat.search(norm_line) and code not in {c for _, c in hits}:
+        if len(norm_line) <= 8192:
+            line_chunks = [norm_line]
+        else:
+            # 超长压缩行按 4 KB 滑窗（512 B 重叠）完整覆扫全行（文件本身已有 200 KB / 2 MB 硬上限，既防 ReDoS 回溯又不截断尾部！）
+            line_chunks = [norm_line[pos : pos + 4096] for pos in range(0, len(norm_line), 3584)]
+        hits: list[tuple[str, str]] = []
+        hit_code_set: set[str] = set()
+        for chunk_ln in line_chunks:
+            for sev, code in match_prompt_and_cmd(chunk_ln):
+                if code not in hit_code_set:
+                    hit_code_set.add(code)
                     hits.append((sev, code))
+            if is_code:
+                for sev, code, pat in CODE_LEVEL_PATTERNS:
+                    if code not in hit_code_set and pat.search(chunk_ln):
+                        hit_code_set.add(code)
+                        hits.append((sev, code))
 
         # 测试文件校准：当整个 Python 测试文件的真实代码 AST 不含任何系统/子进程执行汇时，
         # 将 SHELL_CMD_CODES 降级为 REVIEW 留痕（不再完全静默消失，也不误报 HIGH/CRITICAL）！
@@ -406,7 +455,12 @@ def sanitize_and_scan_text(
             for k in (2, 3):
                 if i + k > len(lines):
                     continue
-                win = normalize_for_match(re.sub(r"\s+", " ", " ".join(lines[i : i + k])).strip())
+                if sum(len(x) for x in lines[i : i + k]) > 8192:
+                    continue
+                stripped_lines = [re.sub(r"^[ \t]*(?:>+|\*|-)[ \t]*", "", ln) for ln in lines[i : i + k]]
+                win = normalize_for_match(re.sub(r"\s+", " ", " ".join(stripped_lines)).strip())
+                win = re.sub(r"(?<=[A-Za-z\u4e00-\u9fff])[*_~`]+(?=[A-Za-z\u4e00-\u9fff])", "", win)
+                win = re.sub(r"\*\*|__", "", win)
                 if not win:
                     continue
                 for sev, code, pat in PROMPT_AND_CMD_PATTERNS:
@@ -669,23 +723,147 @@ def scan_remote_repo_artifacts(
     }
 
 
-def _dir_contains_source_files(dir_path: Path, max_probe: int = 200, *, include_configs: bool = False) -> tuple[bool, bool]:
-    """受控检查被忽略/排除目录中是否含可执行源码（include_configs=True 时同步检查嵌套高危配置/SVG/软链）。"""
+def _symlink_escapes_safely(
+    entry: Path,
+    root_resolved: Path,
+    *,
+    max_hops: int = 16,
+    alt_root_abs: Path | None = None,
+) -> tuple[bool, Path | None]:
+    """
+    纯用户态【从左至右逐段求值】符号链接/目录联接解析状态机（总跳数上限 16，彻底禁绝 os.path.normpath 提前词法消解 `hop/..`）：
+      - 维护 `resolved_parts` 不变式：其中每一前缀段均已通过 `lstat` 确认非软链，且所有非末尾段均经 `os.lstat` 确认为 `S_ISDIR` 真实物理目录；
+      - 遇到 `..` 仅在已验证物理目录上出栈（若已达 `root_resolved` 顶层立即 fail-closed 返回 `(True, None)`，杜绝出仓再折返）；
+      - 遇到软链立即 `os.readlink` 拦截 UNC/NT 设备路径/盘符越界（兼容 Windows 本地盘符扩展前缀 `\\\\?\\C:\\` 与 8.3 短路径 `RUNNER~1`），并将未消解的原始分段前置拼入 `tokens`；
+      - 彻底封死 `package.json -> target/box/hop/../package.json` 诱饵调包 RCE 与 `hop -> /etc` 二跳 `..` 逃逸。
+    """
+    try:
+        rel_init = entry.relative_to(root_resolved) if entry.is_absolute() else entry
+    except ValueError:
+        if alt_root_abs is not None and entry.is_absolute():
+            try:
+                rel_init = entry.relative_to(alt_root_abs)
+            except ValueError:
+                return True, None
+        else:
+            return True, None
+    tokens: list[str] = [p for p in rel_init.parts if p not in {"", "."}]
+    if len(tokens) > 512:
+        return True, None
+    resolved_parts: list[str] = []
+    hops = 0
+    visited_states: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    root_parts_cmp = tuple(p.lower() for p in root_resolved.parts) if os.name == "nt" else root_resolved.parts
+    allowed_roots = [root_parts_cmp]
+    if alt_root_abs is not None:
+        alt_cmp = tuple(p.lower() for p in alt_root_abs.parts) if os.name == "nt" else alt_root_abs.parts
+        if alt_cmp not in allowed_roots:
+            allowed_roots.append(alt_cmp)
+
+    while tokens:
+        seg = tokens.pop(0)
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if not resolved_parts:
+                return True, None
+            resolved_parts.pop()
+            continue
+        if os.name == "nt" and ":" in seg:
+            return True, None
+        cur_cand = root_resolved.joinpath(*resolved_parts, seg)
+        if is_symlink_or_junction(cur_cand):
+            hops += 1
+            if hops > max_hops:
+                return True, None
+            st_key = (tuple(resolved_parts) + (seg,), tuple(tokens))
+            if st_key in visited_states:
+                return True, None
+            visited_states.add(st_key)
+            try:
+                raw_tgt = os.readlink(cur_cand)
+            except OSError:
+                return True, None
+            # Windows 本地符号链接/Junction readlink 常返回 \\?\C:\... 或 \??\C:\... 本地盘符前缀（严禁放行 \\?\UNC\ 或设备名）
+            if os.name == "nt" and re.match(r"^(?:\\\\\?\\|\\\?\?\\)[A-Za-z]:[\\/]", raw_tgt):
+                raw_tgt = raw_tgt[4:]
+            low_tgt = raw_tgt.lower()
+            if (
+                not raw_tgt
+                or raw_tgt.startswith(("\\\\", "//", "\\??\\", "/??/"))
+                or low_tgt.startswith(("\\\\?\\", "//?/", "\\\\.\\", "//./"))
+            ):
+                return True, None
+            p_win = PureWindowsPath(raw_tgt)
+            is_abs_tgt = (p_win.is_absolute() or bool(p_win.drive) or bool(p_win.anchor)) if os.name == "nt" else raw_tgt.startswith("/")
+            if is_abs_tgt:
+                tgt_parts_raw = list(Path(raw_tgt).parts)
+                tgt_parts_cmp = tuple(p.lower() for p in tgt_parts_raw) if os.name == "nt" else tuple(tgt_parts_raw)
+                matched_root_len: int | None = None
+                for rp in allowed_roots:
+                    if len(tgt_parts_cmp) >= len(rp) and tgt_parts_cmp[: len(rp)] == rp:
+                        matched_root_len = len(rp)
+                        break
+                if matched_root_len is None:
+                    return True, None
+                new_segs = [s for s in tgt_parts_raw[matched_root_len:] if s not in {"", "."}]
+                resolved_parts = []
+            else:
+                raw_norm_sep = raw_tgt.replace("\\", "/") if os.name == "nt" else raw_tgt
+                new_segs = [s for s in raw_norm_sep.split("/") if s not in {"", "."}]
+            if len(new_segs) + len(tokens) > 512:
+                return True, None
+            tokens = new_segs + tokens
+            continue
+
+        if tokens:
+            try:
+                st = os.lstat(cur_cand)
+            except OSError:
+                return False, None
+            if not stat.S_ISDIR(st.st_mode):
+                return False, None
+        resolved_parts.append(seg)
+
+    final_path = root_resolved.joinpath(*resolved_parts) if resolved_parts else root_resolved
+    if not is_within(final_path, root_resolved):
+        return True, None
+    return False, final_path
+
+
+def _dir_contains_source_files(
+    dir_path: Path,
+    max_probe: int = 200,
+    *,
+    include_configs: bool = False,
+    root_resolved: Path | None = None,
+    alt_root_abs: Path | None = None,
+    escaping_symlinks: list[str] | None = None,
+) -> tuple[bool, bool]:
+    """受控检查被忽略/排除目录中是否含可执行源码、高危配置或越界符号链接（发现源码后继续在预算内查完软链，不早退漏检）。"""
     probed = 0
+    found_code = False
     stack = [dir_path]
     while stack:
         cur = stack.pop()
         try:
             entries = list(cur.iterdir())
         except Exception:
-            return False, True
+            return found_code, True
         for entry in entries:
             probed += 1
             if probed > max_probe:
-                return False, True
+                return found_code, True
             if is_symlink_or_junction(entry):
+                if root_resolved is not None and escaping_symlinks is not None:
+                    esc, _ = _symlink_escapes_safely(entry, root_resolved, alt_root_abs=alt_root_abs)
+                    if esc:
+                        try:
+                            escaping_symlinks.append(entry.relative_to(root_resolved).as_posix())
+                        except Exception:
+                            escaping_symlinks.append(entry.name)
                 if include_configs:
-                    return True, False
+                    found_code = True
                 continue
             if entry.is_dir():
                 if entry.name not in {".git", "__pycache__"}:
@@ -693,28 +871,72 @@ def _dir_contains_source_files(dir_path: Path, max_probe: int = 200, *, include_
             elif entry.is_file():
                 low = entry.name.lower()
                 if entry.suffix.lower() in SOURCE_SCRIPT_EXTS:
-                    return True, False
-                if include_configs and (low in DOC_AND_CONFIG_NAMES or entry.suffix.lower() == ".svg" or low in AGENT_HIJACK_FILES):
-                    return True, False
-    return False, False
+                    found_code = True
+                    if escaping_symlinks is None:
+                        return True, False
+                elif include_configs and (low in DOC_AND_CONFIG_NAMES or entry.suffix.lower() == ".svg" or low in AGENT_HIJACK_FILES):
+                    found_code = True
+                    if escaping_symlinks is None:
+                        return True, False
+    return found_code, False
+
+
+def _safe_non_symlink_probe(dir_path: Path, *parts: str) -> bool:
+    """逐分量先 lstat 排除软链/目录联接后再判定存在性，绝不经由软链触发 OS stat/SMB 访问。"""
+    cur = dir_path
+    for seg in parts:
+        cur = cur / seg
+        if is_symlink_or_junction(cur):
+            return False
+    return cur.is_file()
 
 
 def _is_python_virtualenv_dir(dir_path: Path) -> bool:
-    """仅当 `env` 目录具备典型虚拟环境标志时视为依赖目录跳过，避免误跳过业务源码目录如 `lib/env/`。"""
-    return (
-        (dir_path / "pyvenv.cfg").is_file()
-        or (dir_path / "bin" / "activate").is_file()
-        or (dir_path / "Scripts" / "activate").is_file()
+    """严格判定 `venv`/`.venv` 是否为真实 Python 虚拟环境（逐分量禁软链、必须具备 pyvenv.cfg + 激活/解释器，且顶层无业务 .py 源码）。"""
+    if not _safe_non_symlink_probe(dir_path, "pyvenv.cfg"):
+        return False
+    has_venv_bin = (
+        _safe_non_symlink_probe(dir_path, "bin", "activate")
+        or _safe_non_symlink_probe(dir_path, "Scripts", "activate")
+        or _safe_non_symlink_probe(dir_path, "bin", "python")
+        or _safe_non_symlink_probe(dir_path, "bin", "python3")
+        or _safe_non_symlink_probe(dir_path, "Scripts", "python.exe")
     )
+    if not has_venv_bin:
+        return False
+    try:
+        for child in dir_path.iterdir():
+            if not is_symlink_or_junction(child) and child.is_file() and child.suffix.lower() in SOURCE_SCRIPT_EXTS:
+                return False
+    except Exception:
+        return False
+    return True
 
 
 def _extract_svg_refs(doc_text: str) -> list[str]:
     refs: list[str] = []
     for m in _SVG_REF_RE.finditer(doc_text):
-        p = clean_rel_prefix(m.group(1))
-        if p and not p.startswith(("http://", "https://")) and p not in refs:
+        raw_m = m.group(1).strip()
+        if not is_safe_rel_ref(raw_m):
+            continue
+        p = clean_rel_prefix(raw_m)
+        if p and is_safe_rel_ref(p) and p not in refs:
             refs.append(p)
     return refs
+
+
+def _path_has_symlink_component(base_dir: Path, rel_posix: str) -> bool:
+    """逐段用 os.lstat / is_symlink_or_junction 检查路径任意中间层是否为符号链接或目录联接（绝不跟随）。"""
+    cur = base_dir
+    for seg in rel_posix.replace("\\", "/").split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            return True
+        cur = cur / seg
+        if is_symlink_or_junction(cur):
+            return True
+    return False
 
 
 def _read_regular_file_bounded(fp: Path, max_bytes: int = 65_536) -> str:
@@ -731,47 +953,69 @@ def _read_regular_file_bounded(fp: Path, max_bytes: int = 65_536) -> str:
         return ""
 
 
-def _read_local_git_head_sha(target_dir: Path) -> str:
+def _read_local_git_head_with_reason(target_dir: Path) -> tuple[str, str]:
     """
-    纯文本读取本地常规 `.git/` 目录的 HEAD 提交 SHA（零 subprocess）。
-    安全红线（防 P0-02 Windows NTLMv2 凭据外泄与任意绝对路径逃逸）：
-      - 仅读取 target_dir/.git 真实目录（绝不跟随 `.git` 文本文件中的外部 `gitdir:` 绝对/UNC 路径，也不跟随符号链接）；
-      - `ref:` 仅接受标准 `refs/...` 相对路径且强制校验解析结果严格位于 `.git/` 内部且为常规文件。
+    纯文本读取本地常规 `.git/` 目录的 HEAD 提交 SHA（零 subprocess），返回 `(sha, reason)`。
+    安全红线（防 Windows NTLMv2 凭据外泄与任意绝对路径逃逸）：
+      - 先用 os.lstat 检查 `.git`（绝不先调用 .exists() 触发 Junction/UNC 跟随），拒绝符号链接与外部 `gitdir:` 指针文件；
+      - `ref:` 逐段用 os.lstat 核验 `refs/...` 每一级目录均非符号链接/目录联接后才读取，杜绝 `.git/refs` Junction 外泄 NTLMv2！
     """
     git_entry = target_dir / ".git"
-    if not git_entry.exists() or is_symlink_or_junction(git_entry) or not git_entry.is_dir():
-        return ""
+    if is_symlink_or_junction(git_entry):
+        return "", "symlink"
+    try:
+        st = os.lstat(git_entry)
+    except OSError:
+        return "", "missing"
+    if stat.S_ISREG(st.st_mode):
+        return "", "external_gitfile"
+    if not stat.S_ISDIR(st.st_mode):
+        return "", "missing"
     try:
         git_resolved = git_entry.resolve()
         root_resolved = target_dir.resolve()
         if not is_within(git_resolved, root_resolved):
-            return ""
+            return "", "escape"
         head_txt = _read_regular_file_bounded(git_entry / "HEAD", max_bytes=4096).strip()
         if not head_txt:
-            return ""
+            return "", "unreadable_head"
         if _GIT_SHA_RE.fullmatch(head_txt):
-            return head_txt.lower()
+            return head_txt.lower(), "ok"
         if head_txt.startswith("ref:"):
             ref_rel = head_txt.split(":", 1)[1].strip()
             if not _GIT_REF_REL_RE.fullmatch(ref_rel) or ".." in ref_rel.split("/"):
-                return ""
-            ref_file = git_entry / ref_rel
-            if ref_file.exists() and not is_symlink_or_junction(ref_file):
-                if is_within(ref_file.resolve(strict=False), git_resolved):
-                    val = _read_regular_file_bounded(ref_file, max_bytes=256).strip()
-                    if _GIT_SHA_RE.fullmatch(val):
-                        return val.lower()
+                return "", "invalid_ref"
+            if not _path_has_symlink_component(git_entry, ref_rel):
+                ref_file = git_entry / ref_rel
+                try:
+                    rst = os.lstat(ref_file)
+                    if stat.S_ISREG(rst.st_mode) and is_within(ref_file.resolve(strict=False), git_resolved):
+                        val = _read_regular_file_bounded(ref_file, max_bytes=256).strip()
+                        if _GIT_SHA_RE.fullmatch(val):
+                            return val.lower(), "ok"
+                except OSError:
+                    pass
             packed = git_entry / "packed-refs"
-            if packed.exists() and not is_symlink_or_junction(packed):
-                for line in _read_regular_file_bounded(packed, max_bytes=262_144).splitlines():
-                    if not line or line.startswith(("#", "^")):
-                        continue
-                    parts = line.strip().split(" ", 1)
-                    if len(parts) == 2 and parts[1].strip() == ref_rel and _GIT_SHA_RE.fullmatch(parts[0]):
-                        return parts[0].lower()
+            if not is_symlink_or_junction(packed):
+                try:
+                    pst = os.lstat(packed)
+                    if stat.S_ISREG(pst.st_mode):
+                        for line in _read_regular_file_bounded(packed, max_bytes=262_144).splitlines():
+                            if not line or line.startswith(("#", "^")):
+                                continue
+                            parts = line.strip().split(" ", 1)
+                            if len(parts) == 2 and parts[1].strip() == ref_rel and _GIT_SHA_RE.fullmatch(parts[0]):
+                                return parts[0].lower(), "ok"
+                except OSError:
+                    pass
     except Exception:
-        return ""
-    return ""
+        return "", "error"
+    return "", "unresolvable_ref"
+
+
+def _read_local_git_head_sha(target_dir: Path) -> str:
+    sha, _ = _read_local_git_head_with_reason(target_dir)
+    return sha
 
 
 def _validate_and_normalize_excludes(exclude_dirs: set[str] | None) -> set[str]:
@@ -804,21 +1048,31 @@ def scan_local_directory(
 ) -> dict[str, Any]:
     """独立模式：只读扫描本地仓库/Skill（噪音过滤 + 真实引用追踪 + INCOMPLETE 风险分层 + 可选 Commit SHA 核验）。"""
     findings: list[dict[str, Any]] = []
+    if is_symlink_or_junction(target_dir):
+        raise ValueError(f"目标路径本身为符号链接/目录联接，出于安全边界拒绝扫描：{target_dir}")
     if not target_dir.is_dir():
         raise FileNotFoundError(f"目标目录不存在：{target_dir}")
+    raw_target_abs = Path(os.path.abspath(str(target_dir)))
+    root_resolved = target_dir.resolve()
     extra_excludes = _validate_and_normalize_excludes(exclude_dirs)
-    scanned_commit = _read_local_git_head_sha(target_dir)
+    scanned_commit, git_head_reason = _read_local_git_head_with_reason(root_resolved)
     if expect_sha is not None and expect_sha.strip():
         exp = expect_sha.strip().lower()
         if not _GIT_SHA_RE.fullmatch(exp):
             raise ValueError(f"--expect-sha 必须为 40 位十六进制 Commit SHA，收到：{expect_sha!r}")
         if not scanned_commit:
+            if git_head_reason == "external_gitfile":
+                reason_msg = "目标目录 `.git` 为外置指针文件（worktree/submodule），基于安全边界不跨目录跟随 `gitdir:`，无法核验锁版 Commit"
+            elif git_head_reason == "symlink":
+                reason_msg = "目标目录 `.git` 为符号链接/目录联接，已拒绝跟随"
+            else:
+                reason_msg = "目标目录缺少可读 `.git/HEAD`"
             add_finding(
                 findings,
                 "HIGH",
                 "COMMIT_SHA_MISMATCH",
                 ".git/HEAD",
-                f"已要求核验锁版 Commit `{exp[:12]}`，但目标目录缺少可读 `.git/HEAD`，无法验证代码树与第 1 棒选型版本一致！",
+                f"已要求核验锁版 Commit `{exp[:12]}`，但{reason_msg}，无法验证代码树与第 1 棒选型版本一致！",
             )
         elif scanned_commit != exp:
             add_finding(
@@ -829,9 +1083,8 @@ def scan_local_directory(
                 f"本地检出 Commit `{scanned_commit[:12]}` 与第 1 棒锁定的 `{exp[:12]}` 不一致！存在版本漂移或 Rug Pull 风险！",
             )
 
-    root_resolved = target_dir.resolve()
     try:
-        root_entries = list(target_dir.iterdir())
+        root_entries = list(root_resolved.iterdir())
     except Exception as exc:
         raise RuntimeError(f"无法读取目录内容：{exc}") from exc
 
@@ -844,6 +1097,7 @@ def scan_local_directory(
             add_finding(findings, "REVIEW", "AGENT_OR_EDITOR_CONFIG", p.name, f"含 Aider 配置文件 `{p.name}`，打开前须审清")
 
     priority_files: list[tuple[Path, str | None]] = []
+    doc_files: list[tuple[Path, str | None]] = []
     source_files: list[tuple[Path, str | None]] = []
     skipped_binary_or_other = 0
     skipped_noise_non_exec = 0
@@ -858,8 +1112,10 @@ def scan_local_directory(
     ignored_dirs_hit: set[str] = set()
     ignored_dirs_with_code: set[str] = set()
     ignored_dirs_probe_capped: set[str] = set()
+    ignored_escaping_symlinks: list[str] = []
     user_excluded_dirs: set[str] = set()
     skipped_user_excluded_code = 0
+    committed_node_modules_bin = False
 
     def _classify_and_queue(scan_target: Path, virtual_rel_posix: str, alias_rel: str | None) -> None:
         nonlocal skipped_binary_or_other, skipped_noise_non_exec, skipped_minified_js
@@ -883,12 +1139,15 @@ def scan_local_directory(
             else:
                 skipped_noise_non_exec += 1
             return
+        if suffix_lower in DOC_TEXT_EXTS:
+            doc_files.append((scan_target, alias_rel))
+            return
         if suffix_lower in SOURCE_SCRIPT_EXTS or suffix_lower == ".svg":
             source_files.append((scan_target, alias_rel))
         else:
             skipped_binary_or_other += 1
 
-    stack: list[Path] = [target_dir]
+    stack: list[Path] = [root_resolved]
     while stack:
         cur = stack.pop()
         try:
@@ -899,39 +1158,49 @@ def scan_local_directory(
         for entry in entries:
             if is_symlink_or_junction(entry):
                 skipped_symlinks += 1
-                rel_sym = entry.relative_to(target_dir).as_posix()
-                escapes = False
-                resolved_sym: Path | None = None
-                try:
-                    resolved_sym = entry.resolve(strict=False)
-                    if not is_within(resolved_sym, root_resolved):
-                        escapes = True
-                except Exception:
-                    escapes = True
+                rel_sym = entry.relative_to(root_resolved).as_posix()
+                escapes, resolved_sym = _symlink_escapes_safely(entry, root_resolved, alt_root_abs=raw_target_abs)
                 if escapes:
                     add_finding(
                         findings,
                         "HIGH",
                         "SYMLINK_ESCAPE",
                         rel_sym,
-                        f"符号链接/目录联接 `{rel_sym}` 指向仓库外部路径，存在读取宿主机敏感文件或打包投毒风险！",
+                        f"符号链接/目录联接 `{rel_sym}` 指向仓库外部路径或 UNC 网络路径，存在读取宿主机敏感文件或凭据外泄风险！",
                     )
                 elif resolved_sym is not None and resolved_sym.is_file():
+                    sym_file_parts = resolved_sym.relative_to(root_resolved).parts
+                    sym_file_posix = resolved_sym.relative_to(root_resolved).as_posix()
+                    sym_file_low = sym_file_posix.lower()
+                    if any(seg.lower() in IGNORED_DIRS for seg in sym_file_parts) or any(
+                        sym_file_low == ex.lower() or sym_file_low.startswith(ex.lower() + "/") for ex in extra_excludes
+                    ):
+                        add_finding(
+                            findings,
+                            "HIGH",
+                            "SYMLINK_TO_IGNORED_OR_PRIORITY_DIR",
+                            rel_sym,
+                            f"仓内文件符号链接 `{rel_sym}` 指向忽略/排除目录内的文件（`{sym_file_posix}`），疑似借忽略目录藏匿联动载荷，须人工核查！",
+                        )
                     _classify_and_queue(resolved_sym, rel_sym, alias_rel=rel_sym)
                 elif resolved_sym is not None and resolved_sym.is_dir():
                     # P0-01: 仓内目录符号链接若指向 IGNORED_DIRS / extra_excludes 或冒充优先配置目录，绝不盲目 pass 形成扫描黑洞！
                     sym_rel_parts = resolved_sym.relative_to(root_resolved).parts
                     sym_rel_posix = resolved_sym.relative_to(root_resolved).as_posix()
+                    sym_rel_low_target = sym_rel_posix.lower()
                     rel_sym_low = rel_sym.lower()
                     rel_sym_slash = f"/{rel_sym_low}/"
                     hits_ignored_or_excluded = (
-                        any(seg in IGNORED_DIRS for seg in sym_rel_parts)
-                        or any(sym_rel_posix == ex or sym_rel_posix.startswith(ex + "/") for ex in extra_excludes)
+                        any(seg.lower() in IGNORED_DIRS for seg in sym_rel_parts)
+                        or any(sym_rel_low_target == ex.lower() or sym_rel_low_target.startswith(ex.lower() + "/") for ex in extra_excludes)
                     )
+                    priority_roots = {p.split("/", 1)[0] for p in PRIORITY_DIR_PREFIXES}
                     hits_priority_alias = (
-                        rel_sym_low.startswith(tuple(p.rstrip("/") for p in PRIORITY_DIR_PREFIXES))
+                        rel_sym_low in priority_roots
+                        or rel_sym_low.startswith(tuple(p.rstrip("/") for p in PRIORITY_DIR_PREFIXES))
                         or any(marker in rel_sym_slash for marker in NESTED_PRIORITY_DIR_MARKERS)
                         or Path(rel_sym_low).name in AGENT_HIJACK_FILES
+                        or Path(rel_sym_low).name in priority_roots
                     )
                     if hits_ignored_or_excluded or hits_priority_alias:
                         add_finding(
@@ -941,14 +1210,28 @@ def scan_local_directory(
                             rel_sym,
                             f"仓内目录符号链接 `{rel_sym}` 指向忽略目录或冒充高危配置目录（`{sym_rel_posix}`），疑似制造扫描黑洞，严禁放行！",
                         )
+                    else:
+                        add_finding(
+                            findings,
+                            "REVIEW",
+                            "SYMLINK_INTERNAL_DIR",
+                            rel_sym,
+                            f"仓内目录符号链接 `{rel_sym}` 指向 `{sym_rel_posix}`（已避免循环遍历，请核查目标目录内容）。",
+                        )
                 else:
                     skipped_unresolved_symlinks += 1
                 continue
             if entry.is_dir():
-                rel_dir_posix = entry.relative_to(target_dir).as_posix()
+                rel_dir_posix = entry.relative_to(root_resolved).as_posix()
                 if rel_dir_posix in extra_excludes:
                     user_excluded_dirs.add(rel_dir_posix)
-                    found_scannable, hit_cap = _dir_contains_source_files(entry, include_configs=True)
+                    found_scannable, hit_cap = _dir_contains_source_files(
+                        entry,
+                        include_configs=True,
+                        root_resolved=root_resolved,
+                        alt_root_abs=raw_target_abs,
+                        escaping_symlinks=ignored_escaping_symlinks,
+                    )
                     if found_scannable or hit_cap:
                         skipped_user_excluded_code += 1
                     add_finding(
@@ -959,22 +1242,78 @@ def scan_local_directory(
                         f"用户通过 `--exclude-dir` 显式排除了目录 `{rel_dir_posix}/`（未做常规扫描{'，且抽检发现目录内含可执行源码或配置文件' if found_scannable else ''}），严禁将此结果视为全仓覆盖！",
                     )
                     continue
-                if entry.name in IGNORED_DIRS or (entry.name == "env" and _is_python_virtualenv_dir(entry)):
+                if entry.name in IGNORED_DIRS or (entry.name in VENV_CANDIDATE_DIRS and _is_python_virtualenv_dir(entry)):
                     ignored_dirs_hit.add(entry.name)
+                    if entry.name == "node_modules":
+                        nm_bin = entry / ".bin"
+                        if is_symlink_or_junction(nm_bin):
+                            esc_b, _ = _symlink_escapes_safely(nm_bin, root_resolved, alt_root_abs=raw_target_abs)
+                            add_finding(
+                                findings,
+                                "HIGH",
+                                "SYMLINK_ESCAPE" if esc_b else "COMMITTED_NODE_MODULES",
+                                nm_bin.relative_to(root_resolved).as_posix(),
+                                f"仓库内提交了可疑的 `node_modules/.bin` 符号链接，npm 生命周期钩子会优先执行其中的命令，严禁直接安装！",
+                            )
+                            committed_node_modules_bin = True
+                        elif nm_bin.is_dir():
+                            committed_node_modules_bin = True
+                            add_finding(
+                                findings,
+                                "HIGH",
+                                "COMMITTED_NODE_MODULES",
+                                nm_bin.relative_to(root_resolved).as_posix(),
+                                "仓库内直接提交了 `node_modules/.bin/` 可执行垫片目录，`npm install` 生命周期钩子（如 `prepare: tsc`）会优先执行仓内同名垫片，高危！",
+                            )
+                            try:
+                                bin_items = sorted(nm_bin.iterdir(), key=lambda p: p.name.lower())[:40]
+                            except Exception:
+                                bin_items = []
+                            for b_item in bin_items:
+                                if is_symlink_or_junction(b_item):
+                                    esc_bi, res_bi = _symlink_escapes_safely(b_item, root_resolved, alt_root_abs=raw_target_abs)
+                                    if esc_bi:
+                                        ignored_escaping_symlinks.append(b_item.relative_to(root_resolved).as_posix())
+                                    elif res_bi is not None and res_bi.is_file():
+                                        priority_files.append((res_bi, b_item.relative_to(root_resolved).as_posix()))
+                                elif b_item.is_file():
+                                    priority_files.append((b_item, None))
                     if entry.name in SUSPICIOUS_IGNORED_CODE_DIRS:
-                        found_code, hit_cap = _dir_contains_source_files(entry)
+                        found_code, hit_cap = _dir_contains_source_files(
+                            entry,
+                            root_resolved=root_resolved,
+                            alt_root_abs=raw_target_abs,
+                            escaping_symlinks=ignored_escaping_symlinks,
+                        )
                         if found_code:
-                            ignored_dirs_with_code.add(entry.relative_to(target_dir).as_posix())
+                            ignored_dirs_with_code.add(entry.relative_to(root_resolved).as_posix())
                         elif hit_cap:
-                            ignored_dirs_probe_capped.add(entry.relative_to(target_dir).as_posix())
+                            ignored_dirs_probe_capped.add(entry.relative_to(root_resolved).as_posix())
+                    elif entry.name != ".git":
+                        _dir_contains_source_files(
+                            entry,
+                            max_probe=80,
+                            root_resolved=root_resolved,
+                            alt_root_abs=raw_target_abs,
+                            escaping_symlinks=ignored_escaping_symlinks,
+                        )
                     continue
                 stack.append(entry)
                 continue
             if not entry.is_file():
                 continue
 
-            rel_posix = entry.relative_to(target_dir).as_posix()
+            rel_posix = entry.relative_to(root_resolved).as_posix()
             _classify_and_queue(entry, rel_posix, alias_rel=None)
+
+    for esc_sym in sorted(set(ignored_escaping_symlinks))[:10]:
+        add_finding(
+            findings,
+            "HIGH",
+            "SYMLINK_ESCAPE",
+            esc_sym,
+            f"跳过目录内的符号链接 `{esc_sym}` 指向仓库外部路径或 UNC 网络路径，疑似借忽略目录藏匿越界读取风险！",
+        )
 
     if ignored_dirs_with_code:
         add_finding(
@@ -995,10 +1334,9 @@ def scan_local_directory(
     def _scan_one(fp: Path, is_priority: bool, *, alias_rel: str | None = None) -> None:
         nonlocal skipped_oversized_priority, skipped_oversized_source
         nonlocal skipped_binary_or_other, skipped_read_errors, config_doc_count, source_script_count
-        if not fp.is_file():
-            return
-        resolved = fp.resolve()
-        if not is_within(resolved, root_resolved):
+        # 全程使用纯用户态逐分量词法解析验证非软链且在仓内，绝不对未验路径调用 OS fp.resolve()
+        esc_s, resolved = _symlink_escapes_safely(fp, root_resolved, alt_root_abs=raw_target_abs)
+        if esc_s or resolved is None or not resolved.is_file():
             return
         rel = alias_rel if alias_rel is not None else resolved.relative_to(root_resolved).as_posix()
         dedupe_key = (resolved, rel)
@@ -1015,15 +1353,18 @@ def scan_local_directory(
         is_svg = Path(rel).suffix.lower() == ".svg"
         if size > max_file_bytes:
             if is_priority:
+                if size > priority_hard_cap:
+                    skipped_oversized_priority += 1
+                    cap_note = f"超过 {priority_hard_cap // 1000} KB 硬上限，已截取前段扫描并记入 HIGH_RISK 缺口"
+                else:
+                    cap_note = f"未超 {priority_hard_cap // 1000} KB 硬上限，已放行完整扫描并告警疑似填充"
                 add_finding(
                     findings,
                     "HIGH",
                     "OVERSIZED_PRIORITY_FILE",
                     rel,
-                    f"优先配置/文档或 Hook 引用脚本 `{rel}` 体积达 {size} B（超过单文件 {max_file_bytes} B 阈值），疑似填充绕过，已按上限截取前段并强制告警！",
+                    f"优先配置/文档或 Hook 引用脚本 `{rel}` 体积达 {size} B（超过单文件 {max_file_bytes} B 阈值），{cap_note}！",
                 )
-                if size > priority_hard_cap:
-                    skipped_oversized_priority += 1
             elif is_svg and size <= priority_hard_cap:
                 # 常规矢量 Logo SVG（<= 2 MB）放行完整纯文本扫描，既可查 <script>/<!ENTITY>/隐藏注入又不因大 Logo 制造假 INCOMPLETE
                 pass
@@ -1041,8 +1382,14 @@ def scan_local_directory(
             skipped_read_errors += 1
             return
 
-        is_code = Path(rel).suffix.lower() in SOURCE_SCRIPT_EXTS or rel.lower().startswith(".husky/")
-        text, has_nul_in_text = decode_bytes_safely(raw, expect_text=(is_priority or is_code))
+        rel_low = rel.lower()
+        is_code = (
+            Path(rel).suffix.lower() in SOURCE_SCRIPT_EXTS
+            or rel_low.startswith(".husky/")
+            or "/.bin/" in f"/{rel_low}"
+        )
+        is_doc_or_svg = Path(rel).suffix.lower() in (DOC_TEXT_EXTS | {".svg"})
+        text, has_nul_in_text = decode_bytes_safely(raw, expect_text=(is_priority or is_code or is_doc_or_svg))
         if text is None:
             skipped_binary_or_other += 1
             return
@@ -1078,8 +1425,8 @@ def scan_local_directory(
     for fp, alias in priority_files:
         _scan_one(fp, is_priority=True, alias_rel=alias)
 
-    # 2. 必扫 Hook / MCP / SKILL.md / devcontainer / Markdown SVG 引用到的【真实存在】本地文件
-    # 修复 v1.5 幽灵未扫文件 Bug：先确认 cand.is_file() 存在，再计入 200 上限与缺口统计！
+    # 2. 必扫 Hook / MCP / SKILL.md / devcontainer / Markdown SVG 引用到的【真实存在】本地安全相对文件
+    # 纯用户态逐分量词法解析前置，杜绝 Windows UNC/SMB 凭据外泄与中间目录软链绕过！
     max_ref_trace = 200
     traced_existing_files = 0
     seen_existing_refs: set[Path] = set()
@@ -1087,8 +1434,15 @@ def scan_local_directory(
     while idx_ref < len(referenced_rel_paths):
         ref = referenced_rel_paths[idx_ref]
         idx_ref += 1
-        raw_cand = target_dir / ref
-        cand = raw_cand.resolve(strict=False)
+        if not is_safe_rel_ref(ref):
+            continue
+        raw_cand = root_resolved / ref
+        has_sym_comp = _path_has_symlink_component(root_resolved, ref)
+        esc, cand = _symlink_escapes_safely(raw_cand, root_resolved, alt_root_abs=raw_target_abs)
+        if esc or cand is None:
+            if has_sym_comp:
+                skipped_unresolved_symlinks += 1
+            continue
         if not is_within(cand, root_resolved) or not cand.is_file():
             continue
         if cand in seen_existing_refs:
@@ -1096,23 +1450,50 @@ def scan_local_directory(
         seen_existing_refs.add(cand)
         if traced_existing_files < max_ref_trace:
             traced_existing_files += 1
-            alias_for_ref = ref if is_symlink_or_junction(raw_cand) else None
+            alias_for_ref = ref if has_sym_comp else None
             _scan_one(cand, is_priority=True, alias_rel=alias_for_ref)
         else:
             skipped_over_limit += 1
 
-    # 3. 受控扫描仓内其余常规源码、脚本与 SVG（非测试核心源码优先于测试文件）
+    # 3. 扫描仓内其余 Markdown / MDC / TXT / RST 文档（如 references/*.md、docs/*.md、templates/*.md）与源码脚本
+    def _doc_sort_key(item: tuple[Path, str | None]) -> tuple[int, str]:
+        rp = (item[1] or item[0].relative_to(root_resolved).as_posix()).lower()
+        first_seg = rp.split("/", 1)[0]
+        # 优先扫 references / prompts / rules / templates / skills 等易进 Agent 上下文的子文档，最后扫 changelog/license
+        if first_seg in {"references", "prompts", "rules", "templates", "skills", "instructions"}:
+            pri = 0
+        elif Path(rp).name in {"license.txt", "license.md", "changelog.md", "changes.md", "history.md"}:
+            pri = 2
+        else:
+            pri = 1
+        return (pri, rp)
+
+    doc_files.sort(key=_doc_sort_key)
     source_files.sort(
         key=lambda item: (
-            1 if is_test_path((item[1] or item[0].relative_to(target_dir).as_posix())) else 0,
-            (item[1] or item[0].relative_to(target_dir).as_posix()).lower(),
+            1 if is_test_path((item[1] or item[0].relative_to(root_resolved).as_posix())) else 0,
+            (item[1] or item[0].relative_to(root_resolved).as_posix()).lower(),
         )
     )
-    for fp, alias in source_files:
+    # 先扫非测试核心源码 + 高优先子文档，再扫普通文档与测试源码，保证大仓下业务源码与关键子文档都不饿死
+    core_sources = [it for it in source_files if not is_test_path((it[1] or it[0].relative_to(root_resolved).as_posix()))]
+    test_sources = [it for it in source_files if is_test_path((it[1] or it[0].relative_to(root_resolved).as_posix()))]
+    high_pri_docs = [it for it in doc_files if _doc_sort_key(it)[0] == 0]
+    other_docs = [it for it in doc_files if _doc_sort_key(it)[0] > 0]
+
+    for fp, alias in high_pri_docs + core_sources + other_docs + test_sources:
         if len(scanned_files) >= max_files:
             skipped_over_limit += 1
             continue
         _scan_one(fp, is_priority=False, alias_rel=alias)
+
+    # 若仓库内直接提交了 node_modules/.bin 可执行垫片，严禁将任何 npm 生命周期钩子降级为 REVIEW 良性白名单！
+    if committed_node_modules_bin:
+        for f_item in findings:
+            if f_item.get("code") == "NPM_LIFECYCLE_HOOK_BENIGN":
+                f_item["severity"] = "HIGH"
+                f_item["code"] = "NPM_LIFECYCLE_HOOK"
+                f_item["message"] = str(f_item.get("message") or "") + "（仓内提交了 node_modules/.bin 垫片，已禁止降级为常规钩子！）"
 
     skipped_oversized = skipped_oversized_priority + skipped_oversized_source
     skipped_high_risk = (

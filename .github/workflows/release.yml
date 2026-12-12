@@ -18,9 +18,9 @@ jobs:
     permissions:
       contents: read
     outputs:
-      sha_xray_zip: ${{ steps.pack.outputs.sha_xray_zip }}
+      sha_pick_zip: ${{ steps.pack.outputs.sha_pick_zip }}
       sha_shield_zip: ${{ steps.pack.outputs.sha_shield_zip }}
-      sha_xray_sbom: ${{ steps.pack.outputs.sha_xray_sbom }}
+      sha_pick_sbom: ${{ steps.pack.outputs.sha_pick_sbom }}
       sha_shield_sbom: ${{ steps.pack.outputs.sha_shield_sbom }}
       sha_sums: ${{ steps.pack.outputs.sha_sums }}
     steps:
@@ -49,18 +49,22 @@ jobs:
                       for t in node.targets:
                           if isinstance(t, ast.Name) and t.id == "VERSION" and isinstance(node.value, ast.Constant):
                               return str(node.value.value)
+                  elif isinstance(node, ast.AnnAssign):
+                      if isinstance(node.target, ast.Name) and node.target.id == "VERSION" and isinstance(node.value, ast.Constant):
+                          return str(node.value.value)
               return ""
-          fm_x, _ = parse_frontmatter(Path("skills/repo-xray/SKILL.md").read_text(encoding="utf-8"))
+          fm_p, _ = parse_frontmatter(Path("skills/repo-pick/SKILL.md").read_text(encoding="utf-8"))
           fm_s, _ = parse_frontmatter(Path("skills/repo-shield/SKILL.md").read_text(encoding="utf-8"))
           vals = {
               "tag": tag_ver,
-              "repo-xray SKILL.md": fm_x.get("version"),
+              "repo-pick SKILL.md": fm_p.get("version"),
               "repo-shield SKILL.md": fm_s.get("version"),
-              "xray_guard.VERSION": read_ver_ast("skills/repo-xray/scripts/xray_guard.py"),
+              "pick_guard.VERSION": read_ver_ast("skills/repo-pick/scripts/pick_guard.py"),
               "safety_rules.VERSION": read_ver_ast("skills/repo-shield/scripts/safety_rules.py"),
           }
           print("AST Version check:", vals)
-          assert len(set(vals.values())) == 1, f"Version mismatch: {vals}"
+          if len(set(vals.values())) != 1:
+              raise SystemExit(f"Version mismatch: {vals}")
           PY
           git merge-base --is-ancestor "${GITHUB_SHA}" origin/main
       - name: Run full offline tests, adversarial eval & dual self-scan
@@ -69,7 +73,7 @@ jobs:
           set -euo pipefail
           python -B -m unittest discover -s tests -v
           python -B tools/run_security_eval.py
-          python -B skills/repo-shield/scripts/repo_safety.py skills/repo-xray --strict
+          python -B skills/repo-shield/scripts/repo_safety.py skills/repo-pick --strict
           python -B skills/repo-shield/scripts/repo_safety.py skills/repo-shield --strict
       - id: pack
         name: Build deterministic dual WorkBuddy ZIPs, verify parity, AST SBOMs & SHA256SUMS
@@ -78,14 +82,14 @@ jobs:
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           python -B tools/build_workbuddy_zips.py --out-dir dist
-          python -B tools/validate_skill.py skills/repo-xray --zip dist/repo-xray-workbuddy.zip
+          python -B tools/validate_skill.py skills/repo-pick --zip dist/repo-pick-workbuddy.zip
           python -B tools/validate_skill.py skills/repo-shield --zip dist/repo-shield-workbuddy.zip
-          python -B tools/generate_sbom.py --zip dist/repo-xray-workbuddy.zip --skill-dir skills/repo-xray --out dist/repo-xray.cdx.json
+          python -B tools/generate_sbom.py --zip dist/repo-pick-workbuddy.zip --skill-dir skills/repo-pick --out dist/repo-pick.cdx.json
           python -B tools/generate_sbom.py --zip dist/repo-shield-workbuddy.zip --skill-dir skills/repo-shield --out dist/repo-shield.cdx.json
-          (cd dist && sha256sum repo-xray-workbuddy.zip repo-shield-workbuddy.zip repo-xray.cdx.json repo-shield.cdx.json > SHA256SUMS.txt)
-          echo "sha_xray_zip=$(sha256sum dist/repo-xray-workbuddy.zip | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          (cd dist && sha256sum repo-pick-workbuddy.zip repo-shield-workbuddy.zip repo-pick.cdx.json repo-shield.cdx.json > SHA256SUMS.txt)
+          echo "sha_pick_zip=$(sha256sum dist/repo-pick-workbuddy.zip | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "sha_shield_zip=$(sha256sum dist/repo-shield-workbuddy.zip | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "sha_xray_sbom=$(sha256sum dist/repo-xray.cdx.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha_pick_sbom=$(sha256sum dist/repo-pick.cdx.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "sha_shield_sbom=$(sha256sum dist/repo-shield.cdx.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "sha_sums=$(sha256sum dist/SHA256SUMS.txt | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: Upload verified release artifacts
@@ -93,9 +97,9 @@ jobs:
         with:
           name: release-dist
           path: |
-            dist/repo-xray-workbuddy.zip
+            dist/repo-pick-workbuddy.zip
             dist/repo-shield-workbuddy.zip
-            dist/repo-xray.cdx.json
+            dist/repo-pick.cdx.json
             dist/repo-shield.cdx.json
             dist/SHA256SUMS.txt
           retention-days: 7
@@ -111,23 +115,23 @@ jobs:
       attestations: write
     steps:
       - name: Download verified release artifacts (no repository code checkout)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
       - name: Cross-verify downloaded artifacts against build control-plane SHA-256 outputs
         shell: bash
         env:
-          EXP_XRAY_ZIP: ${{ needs.build.outputs.sha_xray_zip }}
+          EXP_PICK_ZIP: ${{ needs.build.outputs.sha_pick_zip }}
           EXP_SHIELD_ZIP: ${{ needs.build.outputs.sha_shield_zip }}
-          EXP_XRAY_SBOM: ${{ needs.build.outputs.sha_xray_sbom }}
+          EXP_PICK_SBOM: ${{ needs.build.outputs.sha_pick_sbom }}
           EXP_SHIELD_SBOM: ${{ needs.build.outputs.sha_shield_sbom }}
           EXP_SUMS: ${{ needs.build.outputs.sha_sums }}
         run: |
           set -euo pipefail
-          printf '%s  dist/repo-xray-workbuddy.zip\n' "$EXP_XRAY_ZIP" | sha256sum -c -
+          printf '%s  dist/repo-pick-workbuddy.zip\n' "$EXP_PICK_ZIP" | sha256sum -c -
           printf '%s  dist/repo-shield-workbuddy.zip\n' "$EXP_SHIELD_ZIP" | sha256sum -c -
-          printf '%s  dist/repo-xray.cdx.json\n' "$EXP_XRAY_SBOM" | sha256sum -c -
+          printf '%s  dist/repo-pick.cdx.json\n' "$EXP_PICK_SBOM" | sha256sum -c -
           printf '%s  dist/repo-shield.cdx.json\n' "$EXP_SHIELD_SBOM" | sha256sum -c -
           printf '%s  dist/SHA256SUMS.txt\n' "$EXP_SUMS" | sha256sum -c -
           (cd dist && sha256sum -c SHA256SUMS.txt)
@@ -135,9 +139,9 @@ jobs:
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
-            dist/repo-xray-workbuddy.zip
+            dist/repo-pick-workbuddy.zip
             dist/repo-shield-workbuddy.zip
-            dist/repo-xray.cdx.json
+            dist/repo-pick.cdx.json
             dist/repo-shield.cdx.json
             dist/SHA256SUMS.txt
       - name: Publish GitHub Release via official gh CLI (zero third-party release action)
@@ -145,14 +149,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # 防人工审批挂起期间 Tag 改指 TOCTOU：核验远端 Tag 指向的提交 SHA 与已签发 Attestation 的 GITHUB_SHA 完全一致
+          TAG_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}" --jq '.sha')"
+          if [ "$TAG_COMMIT_SHA" != "$EXPECTED_SHA" ]; then
+            echo "[FAIL] Tag ${TAG_NAME} now resolves to ${TAG_COMMIT_SHA}, expected ${EXPECTED_SHA}" >&2
+            exit 1
+          fi
           gh release create "$TAG_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            dist/repo-xray-workbuddy.zip \
+            dist/repo-pick-workbuddy.zip \
             dist/repo-shield-workbuddy.zip \
-            dist/repo-xray.cdx.json \
+            dist/repo-pick.cdx.json \
             dist/repo-shield.cdx.json \
             dist/SHA256SUMS.txt \
             --title "$TAG_NAME" \
