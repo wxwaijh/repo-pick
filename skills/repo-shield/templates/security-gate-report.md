@@ -1,29 +1,34 @@
-# 开源仓 / Skill 准入安检盖章单（`repo-shield` v2.1 交付模板）
+# 开源仓 / Skill 安全体检结论单（`repo-shield` v2.1）
+
+## 一、人话体检结论（小白直看这里）
+
+- **🚦 最终结论**：`<🟢 可以放心用（APPROVE） / 🟡 可用但需留意下方提醒（CAUTION） / 🔴 发现高危风险，建议立刻放弃（REJECT）>`
+- **🛡️ 暗桩与隐藏指令**：`<如：未发现自动运行暗桩、下载木马或诱导 AI 的隐藏指令>`
+- **🌐 联网与数据去向**：`<如：纯离线运行，不连外网 / 仅连接 api.github.com，用途公开合理 / ⚠️ 发现可疑未知域名 xxx>`
+- **🔒 本机隐私与文件**：`<如：未读取你的电脑密钥、环境变量或隐私目录>`
+- **📌 体检范围说明**：`<如：已重点扫清项目配置与你要拷走的 N 个核心文件；如为高敏生产场景建议先在隔离环境试跑一次>`
+- **👉 下一步**：`<如：回复“开始”我就按这个安全版本帮你落地使用 / 建议换另一个候选>`
+
+---
+
+## 二、专业三维度技术附录（供开发者审计留痕）
 
 > 原则：安全结论**仅对实际扫描的 40 位 Commit SHA 或当前本地快照有效**；三维度严格独立呈报，绝不拿首道静态快筛未命中代替完整安全审计。
 
-## 1. 受检目标与锁版锚点
-- **目标仓库 / 本地路径**：`<owner/repo 或 本地目录>`
-- **锁定 Commit SHA**：`<40 位 SHA / 本地快照时间>`
-- **引入方式（来自选型/用户）**：整包复用 / 精准拆件（仅抽 `<N>` 个文件） / 独立安装 Skill·MCP / 仅扒骨架
-
-## 2. 三维度独立安全核查
+- **受检目标**：`<owner/repo 或 本地目录>` ｜ **锁定 Commit SHA**：`<40 位 SHA / 本地快照时间>` ｜ **引入方式**：`<整包 / 定向拆件 N 文件 / Skill·MCP>`
 
 1. **① 首道静态快筛（`repo_safety.py`）**：
-   - 状态：`NO_MATCH_IN_SCOPE` / `REVIEW` / `HIGH` / `CRITICAL` / `INCOMPLETE [HIGH_RISK|LOW_RISK]`
+   - 模式与状态：`<full / only_files>` ｜ `NO_MATCH_IN_SCOPE / REVIEW / HIGH / CRITICAL / INCOMPLETE [HIGH_RISK|LOW_RISK]`
    - 已扫范围：`<总文件数（配置/文档 X 个，源码/脚本 Y 个）>`
+   - 外连域名汇总（第 4 维证据）：`<domain_1(n), domain_2(n) 或 无外部域名>`
    - 未覆盖范围：`<跳过的非执行噪音/二进制/超大文件/上限外文件 + 静态正则盲区>`
    - 关键告警摘要：`<逐条列出 HIGH / CRITICAL / REVIEW 项与核查结果>`
 2. **② 本机专业 AST / 污点引擎**：
-   - 状态：`DETECTED_READY（已检测到 NVIDIA SkillSpector / agent-audit / snyk agent-scan）` ｜ `NOT_INSTALLED（未安装，不静默安装）`
-3. **③ 人工与模型 10 维源码语义复核**（未逐行审阅部分如实写明）：
+   - 状态：`DETECTED_READY（...）` ｜ `NOT_INSTALLED（未安装，不静默安装）`
+3. **③ AI 与人工 10 维源码语义复核**（未逐行审阅部分如实写明）：
    - [ ] 核心入口行为与简介一致，无越权读取密钥、主目录或 Agent 记忆/配置
    - [ ] 网络外发目标公开可解释，无隐蔽回传、无持久化自启/自改写
-   - [ ] 若含 `.claude/` / `.mcp.json` / `.vscode/` / `.devcontainer/` / `.husky/` / `package.json` 钩子 / `setup.py` / `pyproject.toml` / `.gitmodules` / `CLAUDE.md` / `AGENTS.md`，已逐行人工核查
-   - [ ] 外部依赖与拉取命令已锁死确切版本或 40 位 Commit SHA
-   - **未审/待确认项**：`<诚实列出未阅读文件，必要时在隔离沙箱试跑>`
-
-## 3. 准入盖章裁决（三选一）
-- [ ] **APPROVE（准许引入/拆件）**：附锁版锚点与注意事项
-- [ ] **CAUTION（附条件放行）**：例如仅提取已逐行审清的 `<具体文件列表>`，或禁止执行 `postinstall`（加 `--ignore-scripts`）并在沙箱试跑
-- [ ] **REJECT（拒绝引入）**：说明命中的高危风险与替代建议
+   - [ ] 关键配置（`.claude/`、`.mcp.json`、`.vscode/`、`.devcontainer/`、`.husky/`、`package.json`、`setup.py`、`pyproject.toml`、`.gitmodules`）已逐行核查
+   - [ ] 外部依赖与拉取锚点已锁死确切版本或 40 位 Commit SHA
+   - **未审/待确认项**：`<诚实列出未逐行阅读文件，必要时在隔离沙箱试跑>`
+- **正式准入盖章**：`APPROVE` / `CAUTION` / `REJECT`

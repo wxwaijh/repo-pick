@@ -6,3 +6,4 @@ dist/
 .DS_Store
 Thumbs.db
 *.egg-info/
+.alma-snapshots
