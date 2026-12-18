@@ -45,9 +45,16 @@ MAX_REPORT_PATCH_CHARS = 900
 MAX_TRIAGE_DETAIL_ITEMS = 5
 
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_.-]{1,100}$")
+DEPENDABOT_BOT_USER_ID = 49699333
 DEPENDABOT_WORKFLOW_PATHS = frozenset({".github/workflows/ci.yml", ".github/workflows/release.yml"})
 DEPENDABOT_USES_LINE_RE = re.compile(
     r"^[+-]\s*-?\s*uses:\s+[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}(?:\s+#[^\r\n]{0,80})?\s*$"
+)
+DEPENDABOT_CODE_MENTION_ZWSP_RE = re.compile(
+    r"<code>@\u200b([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?)</code>"
+)
+DEPENDABOT_PLAIN_MENTION_ZWSP_RE = re.compile(
+    r"(^|[\s(\[])@\u200b([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?)(?=$|[\s)\],.:;!?])"
 )
 SENSITIVE_REPO_PREFIXES = (
     ".github/",
@@ -298,28 +305,35 @@ def ring_local_alma_doorbell(
         raise RuntimeError(f"本地 Alma Webhook 监听未就绪 ({safe_url}): {exc.reason}") from None
 
 
-def _is_verified_dependabot_workflow_bump(
+def _is_verified_dependabot_workflow_diff(
     *,
     is_pr: bool,
     author_raw: str,
     user_type_raw: str,
+    user_id_raw: Any = None,
     pr_files: list[dict[str, Any]] | None,
-    guard_alerts: list[str],
-    high_findings: list[dict[str, Any]],
 ) -> bool:
     if not is_pr or author_raw != "dependabot[bot]" or user_type_raw != "Bot":
         return False
-    if guard_alerts or high_findings or not pr_files or len(pr_files) > 5:
+    if user_id_raw is not None and user_id_raw != "":
+        try:
+            if int(user_id_raw) != DEPENDABOT_BOT_USER_ID:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if not pr_files or len(pr_files) > 5:
         return False
 
     saw_uses_change = False
     for fobj in pr_files:
+        if not isinstance(fobj, dict):
+            return False
         fname = str(fobj.get("filename") or "")
         status = str(fobj.get("status") or "")
         patch = str(fobj.get("patch") or "")
         if fname not in DEPENDABOT_WORKFLOW_PATHS or status != "modified" or not patch:
             return False
-        if SYMLINK_OR_SUBMODULE_PATCH_RE.search(patch):
+        if SYMLINK_OR_SUBMODULE_PATCH_RE.search(patch) or str(fobj.get("mode") or "") in {"120000", "160000"}:
             return False
         for line in patch.splitlines():
             if line.startswith(("+++", "---", "@@")):
@@ -329,6 +343,33 @@ def _is_verified_dependabot_workflow_bump(
                     return False
                 saw_uses_change = True
     return saw_uses_change
+
+
+def _strip_dependabot_anti_mention_zwsp(text: str) -> str:
+    """仅剥离 GitHub 官方 Dependabot Release Notes 生成的 `@\\u200bhandle` 防打扰零宽空格。"""
+    cleaned = DEPENDABOT_CODE_MENTION_ZWSP_RE.sub(r"<code>@\1</code>", text)
+    return DEPENDABOT_PLAIN_MENTION_ZWSP_RE.sub(r"\1@\2", cleaned)
+
+
+def _is_verified_dependabot_workflow_bump(
+    *,
+    is_pr: bool,
+    author_raw: str,
+    user_type_raw: str,
+    user_id_raw: Any = None,
+    pr_files: list[dict[str, Any]] | None,
+    guard_alerts: list[str],
+    high_findings: list[dict[str, Any]],
+) -> bool:
+    if guard_alerts or high_findings:
+        return False
+    return _is_verified_dependabot_workflow_diff(
+        is_pr=is_pr,
+        author_raw=author_raw,
+        user_type_raw=user_type_raw,
+        user_id_raw=user_id_raw,
+        pr_files=pr_files,
+    )
 
 
 def classify_and_sanitize_item(
@@ -349,6 +390,14 @@ def classify_and_sanitize_item(
     user_obj = item.get("user") if isinstance(item.get("user"), dict) else {}
     author_raw = str(user_obj.get("login") or "unknown")
     user_type_raw = str(user_obj.get("type") or "")
+    user_id_raw = user_obj.get("id")
+    is_pure_dependabot_diff = _is_verified_dependabot_workflow_diff(
+        is_pr=is_pr,
+        author_raw=author_raw,
+        user_type_raw=user_type_raw,
+        user_id_raw=user_id_raw,
+        pr_files=pr_files,
+    )
 
     guard_alerts: list[str] = []
     format_notes: list[str] = []
@@ -372,8 +421,9 @@ def classify_and_sanitize_item(
     raw_body = str(item.get("body") or "")
     body_truncated = len(raw_body) > MAX_RAW_BODY_SCAN_CHARS
     body_slice = raw_body[:MAX_RAW_BODY_SCAN_CHARS]
-    rs.sanitize_and_scan_text(body_slice, f"{item_key}.raw_body", safety_findings, is_code=False)
-    safe_body_1 = pg.sanitize_untrusted_text(body_slice, f"{item_key}.body", guard_alerts)
+    body_for_scan = _strip_dependabot_anti_mention_zwsp(body_slice) if is_pure_dependabot_diff else body_slice
+    rs.sanitize_and_scan_text(body_for_scan, f"{item_key}.raw_body", safety_findings, is_code=False)
+    safe_body_1 = pg.sanitize_untrusted_text(body_for_scan, f"{item_key}.body", guard_alerts)
     safe_body_2 = rs.sanitize_and_scan_text(safe_body_1, f"{item_key}.body", safety_findings, is_code=False)
     safe_body = pg.neutralize_markdown_fences(safe_body_2).strip()[:MAX_REPORT_BODY_CHARS]
 
@@ -489,6 +539,7 @@ def classify_and_sanitize_item(
         is_pr=is_pr,
         author_raw=author_raw,
         user_type_raw=user_type_raw,
+        user_id_raw=user_id_raw,
         pr_files=pr_files,
         guard_alerts=guard_alerts,
         high_findings=high_findings,

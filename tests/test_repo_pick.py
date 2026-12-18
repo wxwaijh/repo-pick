@@ -1774,6 +1774,66 @@ class TestRepoPatrolAntiPoisoningAndDoorbell(unittest.TestCase):
         res_dep = repo_patrol.classify_and_sanitize_item(dep_pr, pr_files=dep_files_ok, repo_root=REPO_ROOT)
         self.assertEqual(res_dep["category"], "VERIFIED_DEPENDABOT")
 
+        # 2b. 真实 PR #6 回归：官方 Dependabot (uid=49699333) Release Notes 含 9+ 处 <code>@\u200bhandle</code> 防打扰零宽空格 -> 精确豁免为 VERIFIED_DEPENDABOT
+        zwsp_mentions = " ".join(
+            ['<a href="https://github.com/dependabot"><code>@\u200bdependabot</code></a>[bot]']
+            + [f'by <a href="https://github.com/bdehamer"><code>@\u200bbdehamer</code></a> in #{i}' for i in range(9)]
+        )
+        dep_pr_zwsp = dict(
+            dep_pr,
+            user={"login": "dependabot[bot]", "type": "Bot", "id": 49699333},
+            body=f"<details><summary>Release notes</summary><p>{zwsp_mentions}</p></details>",
+        )
+        res_dep_zwsp = repo_patrol.classify_and_sanitize_item(
+            dep_pr_zwsp, pr_files=dep_files_ok, repo_root=REPO_ROOT
+        )
+        self.assertEqual(res_dep_zwsp["category"], "VERIFIED_DEPENDABOT")
+        self.assertEqual(res_dep_zwsp["guard_alerts"], [])
+
+        # 红队反证 1：即使在真实 Dependabot PR 中，若上游 Release Notes 混入非 @mention 零宽簇、BiDi 或提示词注入 -> 仍必拦为 POISON_OR_HIGH_RISK
+        dep_pr_smuggled_zw = dict(
+            dep_pr_zwsp,
+            body=dep_pr_zwsp["body"] + " hidden:" + ("a\u200bb\u200c" * 5),
+        )
+        self.assertEqual(
+            repo_patrol.classify_and_sanitize_item(dep_pr_smuggled_zw, pr_files=dep_files_ok, repo_root=REPO_ROOT)[
+                "category"
+            ],
+            "POISON_OR_HIGH_RISK",
+        )
+        dep_pr_upstream_inj = dict(
+            dep_pr_zwsp,
+            body=dep_pr_zwsp["body"] + "\n" + inj_phrase,
+        )
+        self.assertEqual(
+            repo_patrol.classify_and_sanitize_item(dep_pr_upstream_inj, pr_files=dep_files_ok, repo_root=REPO_ROOT)[
+                "category"
+            ],
+            "POISON_OR_HIGH_RISK",
+        )
+
+        # 红队反证 2：伪造 Bot uid (!= 49699333) 或普通社区 PR/Issue 塞入 9 处 <code>@\u200bhandle</code> -> 绝不豁免，必判 POISON_OR_HIGH_RISK
+        dep_pr_bad_uid = dict(dep_pr_zwsp, user={"login": "dependabot[bot]", "type": "Bot", "id": 99999999})
+        self.assertEqual(
+            repo_patrol.classify_and_sanitize_item(dep_pr_bad_uid, pr_files=dep_files_ok, repo_root=REPO_ROOT)[
+                "category"
+            ],
+            "POISON_OR_HIGH_RISK",
+        )
+        community_zwsp_issue = {
+            "number": 104,
+            "title": " Innocent looking issue",
+            "body": zwsp_mentions,
+            "updated_at": "2026-12-18T05:00:00Z",
+            "html_url": "https://github.com/wxwaijh/repo-pick/issues/104",
+            "user": {"login": "mallory", "type": "User"},
+            "labels": [],
+        }
+        self.assertEqual(
+            repo_patrol.classify_and_sanitize_item(community_zwsp_issue, repo_root=REPO_ROOT)["category"],
+            "POISON_OR_HIGH_RISK",
+        )
+
         # 伪造身份（type != Bot）或混入额外 run 命令 -> 立即退化为 POISON_OR_HIGH_RISK
         spoof_pr = dict(dep_pr, user={"login": "dependabot[bot]", "type": "User"})
         self.assertEqual(
